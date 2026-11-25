@@ -549,11 +549,26 @@ export class WhatsAppClient {
   
   private backupInFlight = false;
   private backupQueued = false;
+  private backupRetryCount = 0;
   private lastBackupAt = 0;
   private lastBackupHash = '';
   private static readonly BACKUP_MIN_INTERVAL_MS = 30_000;
   private static readonly SESSION_BUNDLE_CHUNK_SIZE = 90_000;
-  private static readonly SESSION_BUNDLE_MAX_B64_CHARS = 1_500_000;
+  // 31 Render chunks at 90 KB each, also bounded by the 2 MB compressed
+  // bundle guard below. Turso itself does not inherit Render's env-var cap.
+  private static readonly SESSION_BUNDLE_MAX_B64_CHARS = 2_790_000;
+
+  private queueSessionBackupRetry(): void {
+    if (this.backupQueued || !this.authenticatedSocketOpen || this.sessionBundleInvalidated) return;
+    const retryDelay = Math.min(
+      5 * 60_000,
+      WhatsAppClient.BACKUP_MIN_INTERVAL_MS * 2 ** Math.min(this.backupRetryCount, 4)
+    );
+    this.backupRetryCount++;
+    this.backupQueued = true;
+    // The finally block computes the queued retry delay from lastBackupAt.
+    this.lastBackupAt = Date.now() - WhatsAppClient.BACKUP_MIN_INTERVAL_MS + retryDelay;
+  }
 
   private assembleSessionBundle(env: NodeJS.ProcessEnv): string | undefined {
     const pointer = env.SESSION_BUNDLE_SET || '';
@@ -668,6 +683,19 @@ export class WhatsAppClient {
    * restart or rolling deploy it is stale or empty.
    */
   private async fetchLatestSessionBundle(): Promise<string | undefined> {
+    // When Turso is configured, it is the live durable store. Render's env vars
+    // are deployment snapshots and may point at an older bundle, so consult it
+    // only as a recovery fallback if the database has no valid session.
+    let dbBundle: string | undefined;
+    if (config.turso.databaseUrl) {
+      dbBundle = await getSessionBundleFromDb();
+      if (dbBundle && this.decodeRegisteredSessionBundle(dbBundle)) {
+        console.log(`[WhatsAppClient] 🗄️ Restored latest session bundle from Turso (${dbBundle.length}b).`);
+        return dbBundle;
+      }
+      if (dbBundle) console.warn('[WhatsAppClient] Turso session backup is invalid or unregistered; checking legacy recovery sources.');
+    }
+
     const apiKey = process.env.RENDER_API_KEY;
     const serviceId = process.env.RENDER_SERVICE_ID?.trim() || '';
     if (apiKey && serviceId) {
@@ -705,7 +733,7 @@ export class WhatsAppClient {
       return processBundle;
     }
 
-    const dbBundle = await getSessionBundleFromDb();
+    dbBundle ??= await getSessionBundleFromDb();
     if (dbBundle && this.decodeRegisteredSessionBundle(dbBundle)) {
       console.log(`[WhatsAppClient] 🗄️ Fetched session bundle from database (${dbBundle.length}b).`);
       return dbBundle;
@@ -799,28 +827,62 @@ export class WhatsAppClient {
         }
       }
       if (bundle.length > WhatsAppClient.SESSION_BUNDLE_MAX_B64_CHARS) {
-        console.warn(`[WhatsAppClient] Session backup skipped: bundle exceeds the safe Render environment budget (${bundle.length}b).`);
+        console.warn(`[WhatsAppClient] Session backup skipped: bundle exceeds the safe persistence limit (${bundle.length}b).`);
         this.lastBackupAt = Date.now();
         return;
       }
 
-      // Persist bundle to database store
-      await saveSessionBundleToDb(bundle);
+      // Persist bundle to the database store. The helper reports failures so
+      // we never mistake a swallowed SQL error for a durable backup.
+      const databaseSaved = await saveSessionBundleToDb(bundle);
 
       const crypto = await import('crypto');
       const hash = crypto.createHash('sha1').update(bundle).digest('hex');
       if (hash === this.lastBackupHash) return;
 
+      // Turso is the authoritative durable store. Avoid Render env-var writes
+      // on every credential update: the service has a hard env-var cap, and
+      // changing env vars can trigger a deployment that interrupts this socket.
+      if (databaseSaved && config.turso.databaseUrl) {
+        this.backupRetryCount = 0;
+        this.lastBackupHash = hash;
+        this.lastBackupAt = Date.now();
+        console.log(`[WhatsAppClient] 💾 Persisted authenticated session (${Object.keys(filesMap).length} files kept, ${dropped} pruned, ${bundle.length}b base64) to Turso.`);
+        if (this.pendingSessionRepairFinalization) {
+          try {
+            await this.setPersistentSessionRepairMode(false);
+            this.pendingSessionRepairFinalization = false;
+            if (this.sessionRepairFinalizeTimer) clearTimeout(this.sessionRepairFinalizeTimer);
+            this.sessionRepairFinalizeTimer = null;
+            console.log('[WhatsAppClient] Replacement session is backed up; cleared persistent pairing mode.');
+          } catch (error: any) {
+            console.error(`[WhatsAppClient] Replacement session is backed up, but pairing mode remains set until its flag can be cleared: ${error?.message || error}`);
+            this.scheduleSessionRepairModeFinalizeRetry();
+          }
+        }
+        return;
+      }
+      if (!databaseSaved) {
+        console.warn('[WhatsAppClient] Database session backup failed; checking the configured recovery fallback.');
+      }
+      if (!databaseSaved && config.turso.databaseUrl) {
+        console.error('[WhatsAppClient] Turso is configured but did not confirm the session write; skipping Render env-var mutation and scheduling a database retry.');
+        this.queueSessionBackupRetry();
+        return;
+      }
+
       const apiKey = process.env.RENDER_API_KEY;
       if (!apiKey) {
         console.warn('[WhatsAppClient] Render session backup skipped: RENDER_API_KEY is not configured.');
-        this.lastBackupAt = Date.now();
+        if (!databaseSaved && config.turso.databaseUrl) this.queueSessionBackupRetry();
+        else this.lastBackupAt = Date.now();
         return;
       }
       const serviceId = process.env.RENDER_SERVICE_ID?.trim() || '';
       if (!serviceId) {
         console.warn('[WhatsAppClient] Render session backup skipped: RENDER_SERVICE_ID is not configured.');
-        this.lastBackupAt = Date.now();
+        if (!databaseSaved && config.turso.databaseUrl) this.queueSessionBackupRetry();
+        else this.lastBackupAt = Date.now();
         return;
       }
       const envVarsUrl = `https://api.render.com/v1/services/${serviceId}/env-vars`;
@@ -898,6 +960,7 @@ export class WhatsAppClient {
       }
 
       if (saved) {
+        this.backupRetryCount = 0;
         this.lastBackupHash = hash;
         console.log(`[WhatsAppClient] 💾 Persisted authenticated session (${Object.keys(filesMap).length} files kept, ${dropped} pruned, ${bundle.length}b base64) to Render & DB!`);
         if (this.pendingSessionRepairFinalization) {
@@ -912,9 +975,12 @@ export class WhatsAppClient {
             this.scheduleSessionRepairModeFinalizeRetry();
           }
         }
+      } else {
+        this.queueSessionBackupRetry();
       }
     } catch (err: any) {
       console.warn('[WhatsAppClient] Auto backup to Render failed:', err.message);
+      this.queueSessionBackupRetry();
     } finally {
       this.backupInFlight = false;
       if (this.backupQueued) {

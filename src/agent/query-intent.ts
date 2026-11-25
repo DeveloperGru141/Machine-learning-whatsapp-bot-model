@@ -1,3 +1,5 @@
+import { isIP } from 'node:net';
+
 /** Shared intent and evidence rules for volatile facts and follow-up questions. */
 export interface LiveEvidence {
   kind: 'live' | 'internal' | 'static';
@@ -63,7 +65,20 @@ export function hasFreshLiveEvidence(evidence: LiveEvidence | undefined, now = D
   return Array.isArray(evidence.sources) && evidence.sources.some((source) => {
     try {
       const url = new URL(source);
-      return url.protocol === 'https:' || url.protocol === 'http:';
+      if ((url.protocol !== 'https:' && url.protocol !== 'http:') || url.username || url.password) return false;
+      const hostname = url.hostname.toLowerCase().replace(/\.$/, '');
+      if (!hostname.includes('.') || isIP(hostname) !== 0 ||
+          hostname === 'localhost' || hostname.endsWith('.localhost') ||
+          hostname.endsWith('.local') || hostname.endsWith('.internal') || hostname.endsWith('.test')) {
+        return false;
+      }
+      // Search redirects are not evidence links. Search adapters must resolve these
+      // to a publisher or official data source before marking a result as live.
+      if (hostname === 'news.google.com' || hostname.endsWith('.news.google.com') ||
+          hostname === 'duckduckgo.com' || hostname.endsWith('.duckduckgo.com')) {
+        return false;
+      }
+      return true;
     } catch {
       return false;
     }

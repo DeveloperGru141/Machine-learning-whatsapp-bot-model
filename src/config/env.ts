@@ -32,6 +32,11 @@ const envSchema = z.object({
   ELEVENLABS_API_KEY: z.string().optional(),
   ELEVENLABS_VOICE_ID: z.string().optional(),
   ELEVENLABS_MODEL_ID: z.string().optional(),
+  HF_TOKEN: z.string().optional(),
+  HUGGINGFACE_API_KEY: z.string().optional(),
+  HUGGINGFACE_MODEL: z.string().default('black-forest-labs/FLUX.1-schnell'),
+  HUGGINGFACE_PROVIDER: z.string().default('fal-ai'),
+  BRAVE_SEARCH_API_KEY: z.string().optional(),
   PAIRING_METHOD: z.enum(['code', 'qr']).default('qr'),
   PAIRING_PHONE_NUMBER: z.string().default(''),
   SESSIONS_DIR: z.string().default('./sessions'),
@@ -97,7 +102,7 @@ export const config = {
     apiKeys: (process.env.GROQ_API_KEY || '').split(',').map((k) => k.trim()).filter(Boolean),
     model: process.env.GROQ_MODEL || 'qwen/qwen3.8-27b',
     temperature: Number(process.env.GROQ_TEMPERATURE ?? 0.7),
-    maxTokens: Number(process.env.GROQ_MAX_TOKENS ?? 512),
+    maxTokens: Number(process.env.GROQ_MAX_TOKENS ?? 2048),
     topP: Number(process.env.GROQ_TOP_P ?? 1),
     reasoningEffort: process.env.GROQ_REASONING_EFFORT || 'low',
   },
@@ -117,8 +122,11 @@ export const config = {
   },
   huggingface: {
     apiKey: process.env.HF_TOKEN || process.env.HUGGINGFACE_API_KEY || '',
-    model: process.env.HUGGINGFACE_MODEL || 'black-forest-labs/FLUX.1-Krea-dev',
+    model: process.env.HUGGINGFACE_MODEL || 'black-forest-labs/FLUX.1-schnell',
     provider: process.env.HUGGINGFACE_PROVIDER || 'fal-ai',
+  },
+  webSearch: {
+    braveApiKey: process.env.BRAVE_SEARCH_API_KEY || '',
   },
   elevenlabs: {
     apiKey: process.env.ELEVENLABS_API_KEY || '',

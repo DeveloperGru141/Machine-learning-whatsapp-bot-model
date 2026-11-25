@@ -1,45 +1,85 @@
-import dns from 'node:dns';
-import { Client } from '@gradio/client';
+import { InferenceClient, type InferenceProviderOrPolicy } from '@huggingface/inference';
 import { IPlugin, BotTool, ExecutionContext, ToolResult } from '../types.js';
 import { config } from '../../config/env.js';
-import { fetchPublicHttpUrl, readLimitedResponse } from '../../security/url-policy.js';
 
-// Ensure IPv4 first to prevent DNS/TLS timeouts on Windows and regional ISPs
-try {
-  dns.setDefaultResultOrder('ipv4first');
-} catch {}
+const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+const IMAGE_REQUEST_TIMEOUT_MS = 120_000;
 
-/**
- * Automatically boosts prompt aesthetics and photorealism for top-tier visual outputs.
- */
-function boostPromptQuality(rawPrompt: string): string {
-  const p = rawPrompt.trim();
-  if (/(?:8k|photorealistic|cinematic|hyperrealistic|studio lighting|octane render|masterpiece|ultra detailed|canon|nikon)/i.test(p)) {
-    return p;
+type ImageInferenceClient = Pick<InferenceClient, 'textToImage'>;
+type ImageInferenceClientFactory = (token: string) => ImageInferenceClient;
+
+function detectImageMime(buffer: Buffer): string | undefined {
+  if (buffer.length >= 8 && buffer.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) {
+    return 'image/png';
   }
-  return `${p}, cinematic lighting, photorealistic, highly detailed, sharp focus, 8k resolution, masterpiece`;
+  if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (buffer.length >= 12 && buffer.toString('ascii', 0, 4) === 'RIFF' && buffer.toString('ascii', 8, 12) === 'WEBP') {
+    return 'image/webp';
+  }
+  if (buffer.length >= 6 && /^GIF8[79]a$/.test(buffer.toString('ascii', 0, 6))) {
+    return 'image/gif';
+  }
+  return undefined;
+}
+
+/** Call the supported Hugging Face text-to-image API and validate its binary output. */
+export async function requestGeneratedImage(
+  client: ImageInferenceClient,
+  prompt: string,
+  options: { model?: string; provider?: string; signal?: AbortSignal } = {}
+): Promise<Buffer> {
+  const model = (options.model || config.huggingface.model).trim();
+  const provider = (options.provider || config.huggingface.provider).trim();
+  if (!model) throw new Error('No Hugging Face image model is configured.');
+
+  const image = await client.textToImage(
+    {
+      model,
+      provider: provider as InferenceProviderOrPolicy,
+      inputs: prompt,
+    },
+    { signal: options.signal || AbortSignal.timeout(IMAGE_REQUEST_TIMEOUT_MS) }
+  );
+
+  if (!(image instanceof Blob)) throw new Error('The image provider returned an invalid image response.');
+  if (image.size <= 0) throw new Error('The image provider returned an empty image.');
+  if (image.size > MAX_IMAGE_BYTES) throw new Error('The generated image exceeds the 20 MB send limit.');
+
+  const buffer = Buffer.from(await image.arrayBuffer());
+  const detectedMime = detectImageMime(buffer);
+  const declaredMime = image.type.toLowerCase().split(';', 1)[0];
+  if (!detectedMime || (declaredMime.startsWith('image/') && declaredMime !== detectedMime)) {
+    throw new Error('The image provider returned unsupported or invalid image data.');
+  }
+  return buffer;
 }
 
 export class ImageGenPlugin implements IPlugin {
   name = 'ImageGenerator';
-  version = '2.3.0';
-  description = 'Generates top-tier, hyper-realistic, and artistic images using state-of-the-art open-source FLUX.1 models hosted on Hugging Face Spaces.';
+  version = '3.0.0';
+  description = 'Generates images from text prompts using the configured Hugging Face Inference Provider and model.';
+
+  constructor(
+    private readonly createInferenceClient: ImageInferenceClientFactory = (token) => new InferenceClient(token)
+  ) {}
 
   tools: BotTool[] = [
     {
       name: 'generate_image',
       description:
-        'Generates a stunning, high-definition image from a descriptive text prompt using the world-class open-source FLUX.1 model (by Black Forest Labs via Hugging Face) and delivers the photo directly to WhatsApp. Use whenever someone asks to draw, generate, create, show, or make a picture or image.',
+        'Generates an image from the requested visual description using the configured FLUX.1 text-to-image model, then sends it in WhatsApp. Use for requests to draw, generate, create, show, or make a picture or image.',
       parameters: {
         type: 'object',
         properties: {
           prompt: {
             type: 'string',
-            description: 'Detailed prompt describing the image to generate in English.',
+            description: 'Describe the image to generate. The requested style and details are preserved.',
           },
           caption: {
             type: 'string',
-            description: 'Optional witty caption for the picture in chat.',
+            description: 'Optional caption to include with the generated image.',
           },
         },
         required: ['prompt'],
@@ -48,77 +88,50 @@ export class ImageGenPlugin implements IPlugin {
         args: { prompt: string; caption?: string },
         ctx: ExecutionContext
       ): Promise<ToolResult> => {
-        const rawPrompt = (args.prompt || '').trim();
+        const rawPrompt = typeof args.prompt === 'string' ? args.prompt.trim() : '';
         if (!rawPrompt) {
           return { success: false, message: 'Please provide a prompt describing the image you want to generate.' };
         }
-
-        const prompt = boostPromptQuality(rawPrompt);
-        console.log(`[ImageGen] 🎨 Generating top-tier image with FLUX.1 for: "${prompt.slice(0, 80)}..."`);
-
-        const hfToken = config.huggingface.apiKey;
-
-        // Top-tier official FLUX.1 models running on Hugging Face ZeroGPU (100% free, zero paid credits required)
-        const SPACES = [
-          { id: 'black-forest-labs/FLUX.1-schnell', steps: 4, width: 768, height: 768 },
-          { id: 'black-forest-labs/FLUX.1-dev', steps: 25, width: 768, height: 768, guidance: 3.5 },
-        ];
-
-        for (const target of SPACES) {
-          try {
-            console.log(`[ImageGen] Connecting to top-tier Space "${target.id}"...`);
-            const client = await Client.connect(target.id, {
-              token: hfToken as any,
-            });
-
-            console.log(`[ImageGen] Requesting FLUX.1 inference (${target.width}x${target.height}, ${target.steps} steps)...`);
-            const payload: any = {
-              prompt,
-              seed: Math.floor(Math.random() * 1000000),
-              randomize_seed: true,
-              width: target.width,
-              height: target.height,
-              num_inference_steps: target.steps,
-            };
-            if (target.guidance) {
-              payload.guidance_scale = target.guidance;
-            }
-
-            const result: any = await client.predict('/infer', payload);
-            const fileData = result?.data?.[0];
-            let imageBuffer: Buffer | null = null;
-
-            if (fileData) {
-              const fileUrl = typeof fileData === 'string' ? fileData : fileData?.url;
-
-              if (fileUrl && (fileUrl.startsWith('http://') || fileUrl.startsWith('https://'))) {
-                console.log(`[ImageGen] Fetching generated FLUX.1 image: ${fileUrl.slice(0, 60)}...`);
-                const imgRes = await fetchPublicHttpUrl(fileUrl, { signal: AbortSignal.timeout(15_000) });
-                if (imgRes.ok) {
-                  imageBuffer = await readLimitedResponse(imgRes, 20 * 1024 * 1024);
-                }
-              }
-            }
-
-            if (imageBuffer && imageBuffer.length > 0) {
-              console.log(`[ImageGen] ✅ Top-tier FLUX.1 image generated (${imageBuffer.length} bytes)! Sending to WhatsApp...`);
-              await ctx.sendImage(imageBuffer, args.caption || `🎨 ${rawPrompt}`);
-              return {
-                success: true,
-                message: `Top-tier image generated successfully with FLUX.1 and sent to WhatsApp!`,
-                data: { prompt: rawPrompt, space: target.id, sizeBytes: imageBuffer.length },
-              };
-            }
-          } catch (spaceErr: any) {
-            console.warn(`[ImageGen] Space "${target.id}" inference notice:`, spaceErr.message || spaceErr);
-          }
+        if (rawPrompt.length > 2_000) {
+          return { success: false, message: 'Please keep the image prompt under 2,000 characters.' };
         }
 
-        return {
-          success: false,
-          message:
-            'Could not generate image at this moment. The FLUX.1 GPU cluster is currently busy. Please try again shortly.',
-        };
+        const hfToken = config.huggingface.apiKey.trim();
+        if (!hfToken) {
+          return {
+            success: false,
+            message: 'Image generation is not configured. Set HF_TOKEN or HUGGINGFACE_API_KEY in the deployment environment.',
+          };
+        }
+
+        const model = config.huggingface.model.trim();
+        const provider = config.huggingface.provider.trim();
+        try {
+          console.log(`[ImageGen] Generating ${model} image via ${provider} for: "${rawPrompt.slice(0, 80)}..."`);
+          const client = this.createInferenceClient(hfToken);
+          const imageBuffer = await requestGeneratedImage(client, rawPrompt, { model, provider });
+          const sendResult = await ctx.sendImage(imageBuffer, args.caption?.trim() || `🎨 ${rawPrompt}`);
+          if (!sendResult?.key?.id) {
+            return {
+              success: false,
+              message: 'The image was generated, but WhatsApp did not confirm that it was sent.',
+              data: { prompt: rawPrompt, model, provider, sizeBytes: imageBuffer.length },
+            };
+          }
+
+          return {
+            success: true,
+            message: 'Image generated and sent to WhatsApp.',
+            data: { prompt: rawPrompt, model, provider, sizeBytes: imageBuffer.length },
+          };
+        } catch (err: unknown) {
+          const detail = err instanceof Error ? err.message : String(err || 'Unknown image generation error');
+          console.warn(`[ImageGen] Image generation failed (${model} via ${provider}): ${detail.slice(0, 240)}`);
+          return {
+            success: false,
+            message: 'Could not generate the image right now. Check the configured Hugging Face model, provider access, and inference quota, then try again.',
+          };
+        }
       },
     },
   ];

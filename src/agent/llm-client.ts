@@ -147,7 +147,11 @@ export class LLMClient {
         model: modelName,
         messages: params.messages,
         temperature: params.temperature ?? config.groq.temperature,
-        max_completion_tokens: isOss ? 600 : Math.max(64, params.max_tokens ?? config.groq.maxTokens),
+        // OSS fallbacks used to be hard-capped at 600 tokens even when the
+        // harness requested a larger answer, causing a second truncation path.
+        max_completion_tokens: isOss
+          ? Math.max(2048, params.max_tokens ?? config.groq.maxTokens)
+          : Math.max(64, params.max_tokens ?? config.groq.maxTokens),
         top_p: config.groq.topP,
       };
 

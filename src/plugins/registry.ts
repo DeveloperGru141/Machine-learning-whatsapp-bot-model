@@ -337,19 +337,10 @@ export class PluginRegistry {
       selected.add('send_contextual_sticker');
     }
 
-    // 7. Image Generation (FLUX.1-Krea-dev via Hugging Face router)
-    if (
-      text.includes('image') ||
-      text.includes('picture') ||
-      text.includes('photo') ||
-      text.includes('draw') ||
-      text.includes('paint') ||
-      text.includes('generate') ||
-      text.includes('render') ||
-      text.includes('flux') ||
-      text.includes('sketch') ||
-      text.includes('illustration')
-    ) {
+    // 7. Image generation using the configured Hugging Face Inference model/provider.
+    const imageCreationVerb = /\b(?:draw|paint|sketch|illustrate)\b/.test(text) ||
+      /\b(?:generate|create|make|render|show)\b.{0,40}\b(?:image|picture|photo|artwork|illustration|drawing|painting|sketch)\b/.test(text);
+    if (imageCreationVerb) {
       selected.add('generate_image');
     }
 

@@ -1409,15 +1409,21 @@ export async function markViewOnceRetrieved(id: number): Promise<void> {
 /**
  * Persists the WhatsApp multi-file auth session bundle to the database.
  */
-export async function saveSessionBundleToDb(bundle: string): Promise<void> {
+export async function saveSessionBundleToDb(bundle: string): Promise<boolean> {
+  if (typeof bundle !== 'string' || bundle.trim().length === 0) {
+    console.warn('[DB] Refusing to save an empty WhatsApp session bundle.');
+    return false;
+  }
   try {
     await db.prepare(`
       INSERT INTO whatsapp_session_store (id, bundle, updated_at)
       VALUES ('session_bundle', ?, ?)
       ON CONFLICT(id) DO UPDATE SET bundle = excluded.bundle, updated_at = excluded.updated_at
     `).run(bundle, Date.now());
+    return true;
   } catch (err: any) {
     console.warn('[DB] Failed to save session bundle to whatsapp_session_store:', err?.message || err);
+    return false;
   }
 }
 

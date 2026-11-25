@@ -13,6 +13,20 @@ export interface ManagedContextResult {
   tokenBudgetUsed: number;
 }
 
+export function truncatePreservingEnds(
+  text: string,
+  maxChars: number,
+  marker = '\n[…middle of earlier message omitted to fit context…]\n'
+): string {
+  if (text.length <= maxChars) return text;
+  if (maxChars <= 1) return text.slice(0, Math.max(0, maxChars));
+  const effectiveMarker = maxChars > marker.length ? marker : '…';
+  const retained = maxChars - effectiveMarker.length;
+  const headLength = Math.ceil(retained / 2);
+  const tailLength = Math.floor(retained / 2);
+  return `${text.slice(0, headLength)}${effectiveMarker}${tailLength ? text.slice(-tailLength) : ''}`;
+}
+
 export class ContextManager {
   private readonly TOTAL_CONTEXT_BUDGET = 5000;
   private readonly RAW_HISTORY_MIN_MESSAGES = 8;
@@ -243,12 +257,28 @@ export class ContextManager {
 
         if (tokens > remainingBudget) {
           if (i < this.RAW_HISTORY_MIN_MESSAGES && remainingBudget > 30) {
-            const maxChars = Math.max(50, (remainingBudget - 10) * 4);
-            body = body.slice(0, maxChars) + '... [truncated]';
-            const truncatedContent = isBot ? body : `${cleanSender}: ${body}`;
-            tokens = this.estimateMessageTokens({ role, content: truncatedContent });
-            remainingBudget -= tokens;
-            selectedChronological.unshift({ role, content: truncatedContent });
+            const marker = '\n[…middle of earlier message omitted to fit context…]\n';
+            let low = marker.length + 1;
+            let high = body.length;
+            let bestContent: string | undefined;
+            let bestTokens = 0;
+            while (low <= high) {
+              const maxChars = Math.floor((low + high) / 2);
+              const shortenedBody = truncatePreservingEnds(body, maxChars, marker);
+              const shortenedContent = isBot ? shortenedBody : `${cleanSender}: ${shortenedBody}`;
+              const shortenedTokens = this.estimateMessageTokens({ role, content: shortenedContent });
+              if (shortenedTokens <= remainingBudget) {
+                bestContent = shortenedContent;
+                bestTokens = shortenedTokens;
+                low = maxChars + 1;
+              } else {
+                high = maxChars - 1;
+              }
+            }
+            if (bestContent) {
+              remainingBudget -= bestTokens;
+              selectedChronological.unshift({ role, content: bestContent });
+            }
           }
           continue;
         }

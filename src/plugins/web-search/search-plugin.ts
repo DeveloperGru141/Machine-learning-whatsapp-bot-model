@@ -1,6 +1,8 @@
+import { isIP } from 'node:net';
 import { IPlugin, BotTool, ExecutionContext, ToolResult } from '../types.js';
 import { ragEngine } from '../../core/rag-engine.js';
 import { requiresCurrentWebEvidence } from '../../agent/query-intent.js';
+import { config } from '../../config/env.js';
 
 export interface FootballMatch {
   name: string;
@@ -17,8 +19,14 @@ export interface FootballMatch {
 function decodeSearchHtml(value: string): string {
   return (value || '')
     .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
-    .replace(/&#x([\da-f]{1,6});/gi, (_match, code) => String.fromCodePoint(parseInt(code, 16)))
-    .replace(/&#(\d+);/g, (_match, code) => String.fromCodePoint(Number(code)))
+    .replace(/&#x([\da-f]{1,6});/gi, (match, code) => {
+      const point = parseInt(code, 16);
+      return point <= 0x10ffff ? String.fromCodePoint(point) : match;
+    })
+    .replace(/&#(\d+);/g, (match, code) => {
+      const point = Number(code);
+      return point <= 0x10ffff ? String.fromCodePoint(point) : match;
+    })
     .replace(/&quot;/gi, '"')
     .replace(/&#39;|&apos;/gi, "'")
     .replace(/&lt;/gi, '<')
@@ -35,9 +43,16 @@ export function normalizeSearchSourceUrl(rawUrl: string, baseUrl = 'https://duck
       if (!destination) return undefined;
       parsed = new URL(destination);
     }
+    // Google News RSS uses opaque article tokens that are not stable publisher URLs.
+    // The RSS <source url="..."> field is used for those items instead.
+    if (parsed.hostname === 'news.google.com' || parsed.hostname.endsWith('.news.google.com')) return undefined;
     if (!['https:', 'http:'].includes(parsed.protocol) || parsed.username || parsed.password) return undefined;
-    if (parsed.hostname === 'duckduckgo.com' || parsed.hostname.endsWith('.duckduckgo.com')) return undefined;
-    if (!parsed.hostname.includes('.') || parsed.hostname.startsWith('.') || parsed.hostname.endsWith('.')) return undefined;
+    const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    if (hostname === 'duckduckgo.com' || hostname.endsWith('.duckduckgo.com')) return undefined;
+    if (isIP(hostname) !== 0 || hostname === 'localhost' || hostname.endsWith('.localhost') ||
+        hostname.endsWith('.local') || hostname.endsWith('.internal') || hostname.endsWith('.test')) return undefined;
+    if (!hostname.includes('.') || hostname.startsWith('.') || parsed.hostname.endsWith('.')) return undefined;
+    if (!hostname.split('.').every((label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label))) return undefined;
     parsed.hash = '';
     return parsed.href;
   } catch {
@@ -63,6 +78,38 @@ export function parseDuckDuckGoResults(html: string, limit = 5): Array<{ title: 
       ? decodeSearchHtml(snippetMatch[1].replace(/<[^>]*>/g, '')).replace(/\s+/g, ' ').trim()
       : '';
     if (url && title.length > 5 && snippet.length > 20) results.push({ title, snippet, url });
+  }
+  return results;
+}
+
+/** Query Brave's supported search API when a deployment has an API key configured. */
+export async function queryBraveWebSearch(
+  query: string,
+  apiKey: string,
+  limit = 5
+): Promise<Array<{ title: string; snippet: string; url: string }>> {
+  const url = new URL('https://api.search.brave.com/res/v1/web/search');
+  url.searchParams.set('q', query);
+  url.searchParams.set('count', String(Math.max(1, Math.min(limit, 10))));
+  const response = await fetch(url, {
+    headers: {
+      Accept: 'application/json',
+      'X-Subscription-Token': apiKey,
+    },
+    signal: AbortSignal.timeout(8_000),
+  });
+  if (!response.ok) throw new Error(`Brave Search returned HTTP ${response.status}.`);
+
+  const payload = await response.json() as any;
+  const rawResults = Array.isArray(payload?.web?.results) ? payload.web.results : [];
+  const results: Array<{ title: string; snippet: string; url: string }> = [];
+  for (const item of rawResults) {
+    if (results.length >= Math.max(1, Math.min(limit, 10))) break;
+    const title = decodeSearchHtml(String(item?.title || '')).replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim();
+    const snippet = decodeSearchHtml(String(item?.description || '')).replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim();
+    const sourceUrl = typeof item?.url === 'string' ? normalizeSearchSourceUrl(item.url) : undefined;
+    if (!sourceUrl || title.length <= 5 || snippet.length <= 10) continue;
+    results.push({ title, snippet, url: sourceUrl });
   }
   return results;
 }
@@ -118,13 +165,13 @@ function formatDateForEspn(d: Date): string {
 }
 
 /**
- * Queries Google News RSS for live headlines, breaking match reports, and recent updates.
- * Completely immune to IP blocks and requires no API key.
+ * Queries Google News RSS for live headlines and recent updates, resolving
+ * opaque RSS article links to the publisher URL when the feed provides it.
  */
 export async function queryGoogleNewsRss(
   query: string,
   limit: number = 4
-): Promise<Array<{ title: string; date: string; snippet?: string; url?: string }>> {
+): Promise<Array<{ title: string; date: string; snippet?: string; source?: string; url: string; urlKind: 'article' | 'publisher' }>> {
   try {
     const url = `https://news.google.com/rss/search?q=${encodeURIComponent(query)}&hl=en-US&gl=US&ceid=US:en`;
     const res = await fetch(url, {
@@ -138,41 +185,47 @@ export async function queryGoogleNewsRss(
     if (!res.ok) return [];
 
     const xml = await res.text();
-    const items: Array<{ title: string; date: string; snippet?: string; url?: string }> = [];
-    const itemRegex = /<item>[\s\S]*?<title>([\s\S]*?)<\/title>[\s\S]*?<link>([\s\S]*?)<\/link>[\s\S]*?<pubDate>([\s\S]*?)<\/pubDate>(?:[\s\S]*?<description>([\s\S]*?)<\/description>)?/gi;
+    const items: Array<{ title: string; date: string; snippet?: string; source?: string; url: string; urlKind: 'article' | 'publisher' }> = [];
+    const itemBlocks = [...xml.matchAll(/<item(?:\s[^>]*)?>([\s\S]*?)<\/item\s*>/gi)];
 
-    let match: RegExpExecArray | null;
-    while ((match = itemRegex.exec(xml)) !== null && items.length < limit) {
-      const rawTitle = match[1] || '';
-      const rawUrl = match[2] || '';
-      const rawDate = match[3] || '';
-      const rawDesc = match[4] || '';
+    const element = (block: string, name: string): { attributes: string; content: string } | undefined => {
+      const match = block.match(new RegExp(`<${name}\\b([^>]*)>([\\s\\S]*?)<\\/${name}\\s*>`, 'i'));
+      return match ? { attributes: match[1] || '', content: match[2] || '' } : undefined;
+    };
+    const cleanText = (value: string): string =>
+      decodeSearchHtml(value).replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim();
 
-      const cleanTitle = rawTitle
-        .replace(/<!\[CDATA\[(.*?)\]\]>/g, '$1')
-        .replace(/&amp;/g, '&')
-        .replace(/&quot;/g, '"')
-        .replace(/&#39;/g, "'")
-        .replace(/<[^>]+>/g, '')
-        .trim();
+    for (const itemMatch of itemBlocks) {
+      if (items.length >= Math.max(1, Math.min(limit, 10))) break;
+      const block = itemMatch[1] || '';
+      const title = element(block, 'title');
+      const link = element(block, 'link');
+      const date = element(block, 'pubDate');
+      const description = element(block, 'description');
+      const source = element(block, 'source');
+      const cleanTitle = title ? cleanText(title.content) : '';
+      const cleanSource = source ? cleanText(source.content) : '';
+      const articleUrl = link
+        ? normalizeSearchSourceUrl(cleanText(link.content), 'https://news.google.com/')
+        : undefined;
+      const publisherUrlRaw = source?.attributes.match(/\burl\s*=\s*(["'])(.*?)\1/i)?.[2];
+      const publisherUrl = publisherUrlRaw
+        ? normalizeSearchSourceUrl(decodeSearchHtml(publisherUrlRaw), 'https://news.google.com/')
+        : undefined;
+      // Prefer a direct article URL; when Google supplies an opaque news redirect,
+      // link to its publisher domain rather than exposing a broken RSS redirect.
+      const usableUrl = articleUrl || publisherUrl;
+      if (!usableUrl || cleanTitle.length <= 5) continue;
 
-      const cleanDesc = rawDesc
-        .replace(/<!\[CDATA\[(.*?)\]\]>/g, '$1')
-        .replace(/<[^>]+>/g, '')
-        .replace(/&amp;/g, '&')
-        .replace(/&quot;/g, '"')
-        .replace(/&#39;/g, "'")
-        .trim();
-      const cleanUrl = normalizeSearchSourceUrl(rawUrl, 'https://news.google.com/');
-
-      if (cleanTitle.length > 5) {
-        items.push({
-          title: cleanTitle,
-          date: rawDate.trim(),
-          snippet: cleanDesc.length > 20 ? cleanDesc.slice(0, 200) : undefined,
-          url: cleanUrl,
-        });
-      }
+      const cleanDescription = description ? cleanText(description.content) : '';
+      items.push({
+        title: cleanTitle,
+        date: date ? cleanText(date.content) : '',
+        snippet: cleanDescription.length > 20 ? cleanDescription.slice(0, 200) : undefined,
+        source: cleanSource || undefined,
+        url: usableUrl,
+        urlKind: articleUrl ? 'article' : 'publisher',
+      });
     }
 
     return items;
@@ -394,6 +447,9 @@ export class WebSearchPlugin implements IPlugin {
       execute: async (args: { query?: string; q?: string; force_live?: boolean }, ctx: ExecutionContext): Promise<ToolResult> => {
         try {
           const rawQuery = (args.query || args.q || '').trim();
+          if (!rawQuery) {
+            return { success: false, message: 'A search query is required.' };
+          }
           console.log(`[WebSearch] Performing web lookup: "${rawQuery}"`);
 
           const lower = rawQuery.toLowerCase();
@@ -482,6 +538,29 @@ export class WebSearchPlugin implements IPlugin {
             } catch {}
           }
 
+          // Prefer a supported web-search API when configured. It returns direct
+          // result URLs instead of scraping a search-engine HTML page.
+          const braveApiKey = config.webSearch.braveApiKey.trim();
+          if (braveApiKey) {
+            try {
+              const searchResults = await queryBraveWebSearch(rawQuery, braveApiKey, 5);
+              if (searchResults.length > 0) {
+                const formatted = searchResults.map((result, index) =>
+                  `${index + 1}. ${result.title}: ${result.snippet} (Source: ${result.url})`
+                ).join('\n\n');
+                return {
+                  success: true,
+                  message: `Live Web Search Results for "${rawQuery}":\n${formatted}\n\n[Search complete. Use only these current results for changing facts and include a source link when useful.]`,
+                  data: searchResults,
+                  evidence: { kind: 'live' as const, fetchedAt: Date.now(), sources: searchResults.map((result) => result.url) },
+                };
+              }
+              console.warn(`[WebSearch] Brave Search returned no usable source URLs for "${rawQuery}"; trying fallbacks.`);
+            } catch (braveErr: any) {
+              console.warn(`[WebSearch] Brave Search unavailable: ${String(braveErr?.message || braveErr).slice(0, 180)}`);
+            }
+          }
+
           // 2. Real Web Search: Query DuckDuckGo HTML Search for genuine web snippets
           try {
             const htmlRes = await fetch(
@@ -496,6 +575,10 @@ export class WebSearchPlugin implements IPlugin {
                 signal: AbortSignal.timeout(5000),
               }
             );
+
+            if (htmlRes.status === 202) {
+              console.warn('[WebSearch] DuckDuckGo returned an anti-bot challenge; using the news RSS fallback.');
+            }
 
             if (htmlRes.ok) {
               const html = await htmlRes.text();
@@ -517,21 +600,23 @@ export class WebSearchPlugin implements IPlugin {
             console.warn(`[WebSearch] DDG HTML lookup error: ${ddgHtmlErr.message}`);
           }
 
-          // 3. Fallback: Google News RSS Search (High reliability, never blocked)
+          // 3. Fallback: Google News RSS Search for current headlines.
           try {
             const newsItems = await queryGoogleNewsRss(rawQuery, 4);
             if (newsItems.length > 0) {
               console.log(`[WebSearch] Found ${newsItems.length} news snippet(s) via Google News RSS for "${rawQuery}"`);
               const formattedNews = newsItems
-                .map((n, i) => `${i + 1}. ${n.title} (${n.date})${n.snippet ? `\n   ${n.snippet}` : ''}${n.url ? `\n   Source: ${n.url}` : ''}`)
+                .map((n, i) => {
+                  const publisherLine = n.source ? `\n   Publisher: ${n.source}` : '';
+                  const linkLabel = n.urlKind === 'publisher' ? 'Publisher site (article link unavailable)' : 'Article';
+                  return `${i + 1}. ${n.title} (${n.date})${n.snippet ? `\n   ${n.snippet}` : ''}${publisherLine}\n   ${linkLabel}: ${n.url}`;
+                })
                 .join('\n\n');
               return {
                 success: true,
                 message: `Live News Results for "${rawQuery}":\n\n${formattedNews}\n\n[Search complete. Answer concisely based on these live facts.]`,
                 data: newsItems,
-                ...(newsItems.some((item) => item.url)
-                  ? { evidence: { kind: 'live' as const, fetchedAt: Date.now(), sources: newsItems.map((item) => item.url).filter((url): url is string => Boolean(url)) } }
-                  : {}),
+                evidence: { kind: 'live' as const, fetchedAt: Date.now(), sources: newsItems.map((item) => item.url) },
               };
             }
           } catch {}
