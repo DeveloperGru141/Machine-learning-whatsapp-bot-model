@@ -632,8 +632,9 @@ export class WhatsAppClient {
   }
 
   private installSessionBundle(filesMap: Record<string, string>): number {
-    const stagingDir = `${config.paths.sessions}.restore-${process.pid}-${Date.now()}`;
-    const previousDir = `${config.paths.sessions}.unlinked-${process.pid}-${Date.now()}`;
+    const sessionDir = config.paths.sessions;
+    const stagingDir = `${sessionDir}.restore-${process.pid}-${Date.now()}`;
+    const previousDir = path.join(sessionDir, `.unlinked-${process.pid}-${Date.now()}`);
     fs.mkdirSync(path.dirname(stagingDir), { recursive: true });
     fs.mkdirSync(stagingDir, { recursive: true });
 
@@ -656,15 +657,41 @@ export class WhatsAppClient {
         fs.writeFileSync(path.join(stagingDir, resetMarker), new Date().toISOString(), 'utf8');
       }
 
-      const hadPrevious = fs.existsSync(config.paths.sessions);
-      if (hadPrevious) fs.renameSync(config.paths.sessions, previousDir);
+      // Render can mount the session directory on a different filesystem from
+      // its parent, so renaming the whole directory can fail with EXDEV. Move
+      // only its files into a backup directory on the same mount, then copy the
+      // validated staged files into place.
+      fs.mkdirSync(sessionDir, { recursive: true });
+      fs.mkdirSync(previousDir, { recursive: true });
+      const previousFiles: string[] = [];
+      const installedFiles: string[] = [];
       try {
-        fs.renameSync(stagingDir, config.paths.sessions);
+        for (const entry of fs.readdirSync(sessionDir, { withFileTypes: true })) {
+          if (!entry.isFile()) continue;
+          fs.renameSync(path.join(sessionDir, entry.name), path.join(previousDir, entry.name));
+          previousFiles.push(entry.name);
+        }
+
+        for (const fileName of fs.readdirSync(stagingDir)) {
+          fs.copyFileSync(path.join(stagingDir, fileName), path.join(sessionDir, fileName));
+          installedFiles.push(fileName);
+        }
+
+        fs.rmSync(previousDir, { recursive: true, force: true });
       } catch (err) {
-        if (hadPrevious && fs.existsSync(previousDir)) fs.renameSync(previousDir, config.paths.sessions);
+        for (const fileName of installedFiles) {
+          fs.rmSync(path.join(sessionDir, fileName), { force: true });
+        }
+        for (const fileName of previousFiles) {
+          const backupFile = path.join(previousDir, fileName);
+          if (fs.existsSync(backupFile)) {
+            fs.renameSync(backupFile, path.join(sessionDir, fileName));
+          }
+        }
+        fs.rmSync(previousDir, { recursive: true, force: true });
         throw err;
       }
-      if (hadPrevious) fs.rmSync(previousDir, { recursive: true, force: true });
+      fs.rmSync(stagingDir, { recursive: true, force: true });
     } catch (err) {
       fs.rmSync(stagingDir, { recursive: true, force: true });
       throw err;
