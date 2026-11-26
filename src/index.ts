@@ -703,13 +703,16 @@ function startHealthServer() {
     console.log(`🌐 [HealthServer] Production health endpoint listening on http://0.0.0.0:${port}/health`);
   });
 
-  // Render Free Tier anti-sleep self-pinger (every 5 minutes)
-  const renderUrl = process.env.RENDER_EXTERNAL_URL || 'https://forgelabs-whatsapp-bot-m681.onrender.com';
-  const keepAliveUrl = `${renderUrl.replace(/\/$/, '')}/health`;
-  const renderPingTimer = setInterval(() => {
-    fetch(keepAliveUrl, { signal: AbortSignal.timeout(8_000) }).catch(() => {});
-  }, 5 * 60 * 1000);
-  renderPingTimer.unref();
+  // Ping this service only when the deployment platform supplies its own URL.
+  // Local runs must never keep an old Render service alive by accident.
+  const renderUrl = process.env.RENDER_EXTERNAL_URL?.trim();
+  if (renderUrl) {
+    const keepAliveUrl = `${renderUrl.replace(/\/$/, '')}/health`;
+    const renderPingTimer = setInterval(() => {
+      fetch(keepAliveUrl, { signal: AbortSignal.timeout(8_000) }).catch(() => {});
+    }, 5 * 60 * 1000);
+    renderPingTimer.unref();
+  }
 }
 
 const cleanupLock = () => {
