@@ -48,5 +48,12 @@
   },
   "devDependencies": {
     "tsx": "^4.19.3"
+  },
+  "allowScripts": {
+    "@whiskeysockets/baileys@7.0.0-rc14": true,
+    "esbuild@0.28.2": true,
+    "ffmpeg-static@5.3.0": true,
+    "protobufjs@7.6.6": true,
+    "sharp@0.33.5": true
   }
 }
