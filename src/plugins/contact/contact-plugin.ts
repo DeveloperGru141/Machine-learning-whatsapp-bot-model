@@ -395,7 +395,7 @@ export class ContactPlugin implements IPlugin {
     {
       name: 'send_message_to_contact',
       description:
-        'Lets the owner send a direct WhatsApp text to an explicitly named recipient. Other users can only ask for a message to be relayed to the configured owner from a private chat. Requires the exact recipient and exact message text; never infers either from recent chat history.',
+        'Send a direct WhatsApp message now when the user gives an exact recipient and exact message. Resolve a saved contact name inside this tool; do not call get_contact first and return a lookup query instead. Other users may only relay exact text to the configured owner from a private chat. Never infer either value from history.',
       parameters: {
         type: 'object',
         properties: {
@@ -707,7 +707,7 @@ export class ContactPlugin implements IPlugin {
           console.error('[ContactPlugin] Error sending message to contact:', err);
           return {
             success: false,
-            message: `Failed to send message: ${err.message}`,
+            message: 'I could not send that message just now. Please try again shortly.',
           };
         }
       },

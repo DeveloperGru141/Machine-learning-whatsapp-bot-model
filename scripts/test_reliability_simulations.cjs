@@ -95,6 +95,25 @@ async function testHarnessContinuations() {
     assert.strictEqual(replies.pop(), 'The summary starts here and preserves the final requested detail.');
     assert(calls[1].messages[0].content.includes('Preserve all material facts'), 'Synthesis must prioritize completeness');
 
+    calls.length = 0;
+    replies.length = 0;
+    llmClient.chatCompletion = async (params) => {
+      calls.push(params);
+      return response(null, 'tool_calls', [{
+        id: 'call-failed-tool',
+        type: 'function',
+        function: { name: 'simulated_tool', arguments: '{}' },
+      }]);
+    };
+    pluginRegistry.executeTool = async () => ({
+      success: false,
+      message: 'SQLITE_ERROR: API_KEY=private-value; internal failure details',
+      data: { stack: 'must not be surfaced' },
+    });
+    await harness.handleMessage('Run the simulated action', context);
+    assert.strictEqual(calls.length, 1, 'A failed tool must not be sent to an LLM for error interpretation.');
+    assert.strictEqual(replies.pop(), "Sorry, I couldn't complete that just now. Please try again shortly.");
+
     const bounded = boundToolOutput(`HEAD${'x'.repeat(100)}TAIL`, 80);
     assert(bounded.includes('HEAD') && bounded.includes('TAIL'), 'Long tool results should retain both beginning and ending');
     assert(bounded.includes('middle of tool result omitted'), 'Clipped tool results must disclose omitted content');
@@ -127,7 +146,7 @@ async function testHarnessContinuations() {
     pluginRegistry.executeTool = originalExecuteTool;
     analyticsEngine.trackEvent = originalTrackEvent;
   }
-  console.log('✅ Harness: direct and post-tool token-limit continuations, single tool execution, explicit result clipping');
+  console.log('✅ Harness: complete continuations, one-shot tool execution, safe failures, explicit result clipping');
 }
 
 async function testSessionPersistence() {

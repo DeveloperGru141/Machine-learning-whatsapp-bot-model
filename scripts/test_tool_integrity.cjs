@@ -11,6 +11,7 @@ async function main() {
     { groupAdminPlugin },
     { chatLogger },
     { config },
+    { formatToolResultForSynthesis },
   ] = await Promise.all([
     import('../dist/memory/db.js'),
     import('../dist/plugins/web-search/search-plugin.js'),
@@ -21,6 +22,7 @@ async function main() {
     import('../dist/plugins/group-admin/admin-plugin.js'),
     import('../dist/memory/chat-logger.js'),
     import('../dist/config/env.js'),
+    import('../dist/agent/harness.js'),
   ]);
 
   await initDatabase();
@@ -155,6 +157,9 @@ async function main() {
   assert(!(await namesFor('yes')).includes('send_message_to_contact'), 'A generic yes must never infer contact dispatch from earlier chat history.');
   assert(!(await namesFor('send it')).includes('send_message_to_contact'), 'A vague continuation must not infer recipient or message text from earlier history.');
   assert((await namesFor('send a message to alex saying I am running late')).includes('send_message_to_contact'));
+  assert((await namesFor('send Alex a message saying I am running late')).includes('send_message_to_contact'));
+  assert((await namesFor('send Alex this: I am running late')).includes('send_message_to_contact'));
+  assert((await namesFor('contact_send to Alex: I am running late')).includes('send_message_to_contact'));
   const groupTools = await namesFor('send this update to the Dev Hub group');
   assert(groupTools.includes('send_message_to_group'));
   assert(!groupTools.includes('send_message_to_contact'), 'Group messages must not route through the contact sender.');
@@ -165,6 +170,36 @@ async function main() {
   assert(broadcastTools.includes('broadcast_group_motivation'));
   assert(!broadcastTools.includes('send_message_to_group'));
   assert(!broadcastTools.includes('send_message_to_contact'));
+
+  const failedToolOutput = formatToolResultForSynthesis('broken_tool', {
+    success: false,
+    message: 'SQLITE_ERROR: API_KEY=private-value and internal stack details',
+    data: { error: 'database failure' },
+  });
+  assert.match(failedToolOutput, /did not complete/i);
+  assert.doesNotMatch(failedToolOutput, /SQLITE_ERROR|API_KEY|private-value|database failure/i,
+    'Failed tool details and data must not enter response synthesis.');
+  const successfulToolOutput = formatToolResultForSynthesis('healthy_tool', {
+    success: true,
+    message: 'Completed with verified result.',
+  });
+  assert.match(successfulToolOutput, /Completed with verified result/);
+
+  await pluginRegistry.registerPlugin({
+    name: `ThrowingToolFixture-${suffix}`,
+    version: '1.0.0',
+    description: 'Registry exception handling fixture',
+    tools: [{
+      name: `throwing_tool_${safeSuffix}`,
+      description: 'Throws a deliberately sensitive error in a test.',
+      parameters: { type: 'object', properties: {} },
+      execute: async () => { throw new Error('SQLITE_ERROR: API_KEY=private-value'); },
+    }],
+  });
+  const caughtFailure = await pluginRegistry.executeTool(`throwing_tool_${safeSuffix}`, {}, {});
+  assert.equal(caughtFailure.success, false);
+  assert.doesNotMatch(caughtFailure.message, /SQLITE_ERROR|API_KEY|private-value/,
+    'The registry must not expose thrown exception details.');
 
   // A single partial-name contact match is still only a suggestion, never a send target.
   const ownerJid = config.bot.owners.find((jid) => jid && !jid.endsWith('@lid'));

@@ -5,6 +5,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 \
     python3-pip \
     ffmpeg \
+    poppler-utils \
     ca-certificates \
     curl \
     && pip3 install --no-cache-dir --break-system-packages edge-tts==7.3.1 yt-dlp==2026.10.26 \

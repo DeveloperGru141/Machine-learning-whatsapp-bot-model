@@ -158,10 +158,18 @@ async function main() {
   assert.equal(inferenceArgs.provider, 'fal-ai');
   assert.equal(inferenceArgs.inputs, 'A watercolor dragon', "The user's requested style and prompt must be preserved.");
   assert(inferenceOptions.signal instanceof AbortSignal, 'Inference requests must have a timeout signal.');
+  assert.equal(inferenceOptions.retry_on_error, false,
+    'Disable the SDK unlimited 503 retry loop so provider fallback and timeout handling can run.');
   await assert.rejects(
     requestGeneratedImage({ textToImage: async () => new Blob(['not an image'], { type: 'text/plain' }) }, 'invalid'),
     /invalid image data/i
   );
+
+  await requestGeneratedImage(imageClient, 'A watercolor dragon', {
+    model: 'black-forest-labs/FLUX.1-schnell',
+    provider: 'auto',
+  });
+  assert.equal(inferenceArgs.provider, 'auto', 'Automatic provider routing should be supported.');
 
   const previousToken = config.huggingface.apiKey;
   const previousModel = config.huggingface.model;
@@ -198,6 +206,25 @@ async function main() {
       { sendImage: async () => undefined }
     );
     assert.equal(noAck.success, false, 'The image tool must not claim delivery without a WhatsApp acknowledgement.');
+
+    const providersTried = [];
+    const providerFallbackTool = new ImageGenPlugin(() => ({
+      textToImage: async (args) => {
+        providersTried.push(args.provider);
+        if (args.provider === 'fal-ai') {
+          const providerUnavailable = new Error('provider temporarily unavailable');
+          providerUnavailable.httpResponse = { status: 503 };
+          throw providerUnavailable;
+        }
+        return new Blob([png], { type: 'image/png' });
+      },
+    })).tools[0];
+    const fallbackResult = await providerFallbackTool.execute(
+      { prompt: 'A watercolor dragon' },
+      { sendImage: async () => ({ key: { id: 'fallback-image-id' } }) }
+    );
+    assert.equal(fallbackResult.success, true, 'Provider availability failures should retry with automatic routing.');
+    assert.deepEqual(providersTried, ['fal-ai', 'auto']);
   } finally {
     config.huggingface.apiKey = previousToken;
     config.huggingface.model = previousModel;

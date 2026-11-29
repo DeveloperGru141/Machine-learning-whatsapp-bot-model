@@ -1,153 +1,101 @@
+import { spawn } from 'node:child_process';
 import zlib from 'node:zlib';
 import { IPlugin, BotTool, ExecutionContext, ToolResult } from '../types.js';
 import { unwrapMessage } from '../../core/normalizer.js';
 import { downloadMediaMessageBounded } from '../../security/media-limits.js';
 
 const MAX_DOCUMENT_BYTES = 12 * 1024 * 1024;
-const MAX_PDF_TOTAL_INFLATED_BYTES = 8 * 1024 * 1024;
-const MAX_PDF_STREAM_INFLATED_BYTES = 1 * 1024 * 1024;
-const MAX_PDF_STREAMS_TO_SCAN = 32;
+const MAX_PDF_PAGES = 100;
+const MAX_PDF_OUTPUT_BYTES = 2 * 1024 * 1024;
+const PDF_PROCESS_TIMEOUT_MS = 20_000;
 const MAX_DOCX_XML_BYTES = 8 * 1024 * 1024;
+const MAX_DOCUMENT_TEXT_CHARS = 10_000;
 
-/**
- * Decodes standard PDF literal string escape sequences
- */
-function unescapePdfText(str: string): string {
-  return str
-    .replace(/\\n/g, '\n')
-    .replace(/\\r/g, '\r')
-    .replace(/\\t/g, '\t')
-    .replace(/\\b/g, '\b')
-    .replace(/\\f/g, '\f')
-    .replace(/\\\(/g, '(')
-    .replace(/\\\)/g, ')')
-    .replace(/\\\\/g, '\\')
-    .replace(/\\([0-7]{1,3})/g, (_, oct) => {
-      try {
-        return String.fromCharCode(parseInt(oct, 8));
-      } catch {
-        return '';
+/** Extracts real page text with Poppler, bounded by page, output, and runtime limits. */
+export async function extractTextFromPdf(buffer: Buffer): Promise<string> {
+  const header = buffer.subarray(0, Math.min(buffer.length, 1024)).toString('latin1');
+  if (!header.includes('%PDF-')) {
+    throw new Error('The attached file is not a valid PDF.');
+  }
+
+  const extraction = await new Promise<{ output: Buffer; outputLimitReached: boolean }>((resolve, reject) => {
+    const runUnprivileged = typeof process.getuid === 'function' && process.getuid() === 0;
+    const child = spawn(
+      'pdftotext',
+      ['-layout', '-enc', 'UTF-8', '-f', '1', '-l', String(MAX_PDF_PAGES), '-', '-'],
+      {
+        stdio: ['pipe', 'pipe', 'ignore'],
+        windowsHide: true,
+        env: { PATH: process.env.PATH || '/usr/bin:/bin', LANG: 'C.UTF-8', HOME: '/tmp', TMPDIR: '/tmp' },
+        ...(runUnprivileged ? { uid: 65534, gid: 65534 } : {}),
+      }
+    );
+    const chunks: Buffer[] = [];
+    let outputBytes = 0;
+    let outputLimitReached = false;
+    let timedOut = false;
+    let settled = false;
+    const finish = (err?: Error, result?: Buffer) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve({ output: result || Buffer.alloc(0), outputLimitReached });
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGKILL');
+    }, PDF_PROCESS_TIMEOUT_MS);
+    timer.unref?.();
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      const remaining = MAX_PDF_OUTPUT_BYTES - outputBytes;
+      if (remaining > 0) {
+        const boundedChunk = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+        chunks.push(boundedChunk);
+        outputBytes += boundedChunk.length;
+      }
+      if (chunk.length > remaining) {
+        outputLimitReached = true;
+        child.kill('SIGKILL');
       }
     });
-}
-
-/**
- * Extracts plain text from a raw PDF buffer without external dependencies.
- * Uses regex-based stream chunk extraction, zlib decompression of FlateDecode streams,
- * and text extraction from PDF text blocks (Tj, TJ operators).
- */
-export function extractTextFromPdf(buffer: Buffer): string {
-  const textChunks: string[] = [];
-  const rawLatin = buffer.toString('latin1');
-
-  // Search for stream ... endstream blocks
-  const streamRegex = /stream\r?\n([\s\S]*?)\r?\nendstream/g;
-  let match: RegExpExecArray | null;
-  let totalInflatedBytes = 0;
-  let streamsScanned = 0;
-
-  while ((match = streamRegex.exec(rawLatin)) !== null) {
-    if (++streamsScanned > MAX_PDF_STREAMS_TO_SCAN) break;
-    const remainingInflatedBytes = MAX_PDF_TOTAL_INFLATED_BYTES - totalInflatedBytes;
-    if (remainingInflatedBytes <= 0) break;
-    const rawStream = match[1];
-    let streamText = '';
-
-    // Check if the stream is compressed (FlateDecode)
-    let contentToScan = rawStream;
-    try {
-      const streamBuf = Buffer.from(rawStream, 'latin1');
-      const decompressed = zlib.inflateSync(streamBuf, {
-        maxOutputLength: Math.min(MAX_PDF_STREAM_INFLATED_BYTES, remainingInflatedBytes),
-      });
-      contentToScan = decompressed.toString('latin1');
-      totalInflatedBytes += decompressed.length;
-    } catch {
-      try {
-        const streamBuf = Buffer.from(rawStream, 'latin1');
-        const decompressed = zlib.inflateRawSync(streamBuf, {
-          maxOutputLength: Math.min(MAX_PDF_STREAM_INFLATED_BYTES, remainingInflatedBytes),
-        });
-        contentToScan = decompressed.toString('latin1');
-        totalInflatedBytes += decompressed.length;
-      } catch {
-        // Use raw uncompressed stream data
+    // Poppler may close stdin after an early parse error or when the output cap is reached.
+    child.stdin.on('error', () => {});
+    child.on('error', (err: NodeJS.ErrnoException) => {
+      finish(
+        err.code === 'ENOENT'
+          ? new Error('PDF reading is unavailable on this server.')
+          : new Error('The PDF could not be processed.')
+      );
+    });
+    child.on('close', (code) => {
+      if (timedOut) {
+        finish(new Error('PDF processing took too long. Please try a smaller PDF.'));
+        return;
       }
-    }
-
-    // Look for PDF string literals in parenthetical operators: (text) Tj
-    const tjRegex = /\(([^()]*)\)\s*(?:Tj|'|")/g;
-    let tjMatch: RegExpExecArray | null;
-    while ((tjMatch = tjRegex.exec(contentToScan)) !== null) {
-      const decoded = unescapePdfText(tjMatch[1]);
-      if (decoded.trim()) {
-        streamText += decoded + ' ';
+      if (code !== 0 && !outputLimitReached) {
+        finish(new Error('The PDF could not be read. It may be damaged or password-protected.'));
+        return;
       }
-    }
+      finish(undefined, Buffer.concat(chunks, outputBytes));
+    });
+    child.stdin.end(buffer);
+  });
 
-    // Look for PDF array operators: [ (text1) 20 (text2) ] TJ
-    const arrayTjRegex = /\[(.*?)\]\s*TJ/gi;
-    let arrayMatch: RegExpExecArray | null;
-    while ((arrayMatch = arrayTjRegex.exec(contentToScan)) !== null) {
-      const parts = arrayMatch[1].match(/\(([^()]*)\)/g);
-      if (parts) {
-        const joined = parts.map((p) => unescapePdfText(p.slice(1, -1))).join('');
-        if (joined.trim()) {
-          streamText += joined + ' ';
-        }
-      }
-    }
-
-    if (streamText.trim()) {
-      textChunks.push(streamText.trim());
-    } else {
-      // Fallback: extract printable ASCII/UTF-8 words from stream content
-      const readableWords = contentToScan.match(/[\x20-\x7E\t\n\r]{4,}/g);
-      if (readableWords) {
-        const cleaned = readableWords
-          .map((w) => w.trim())
-          .filter((w) => w.length > 5 && !w.startsWith('/') && !w.includes('Font') && !w.includes('Obj'))
-          .join(' ');
-        if (cleaned.length > 30) {
-          textChunks.push(cleaned);
-        }
-      }
-    }
-  }
-
-  // Fallback if no streams matched or yielded text: scan entire buffer for text literals and printable strings
-  if (textChunks.join('\n').length < 50) {
-    const globalTj = rawLatin.match(/\(([^()]{3,})\)\s*(?:Tj|'|"|TJ)/g);
-    if (globalTj) {
-      const extracted = globalTj
-        .map((m) => unescapePdfText(m.replace(/^\(|\)\s*(?:Tj|'|"|TJ)?$/gi, '')))
-        .join(' ');
-      if (extracted.trim()) textChunks.push(extracted.trim());
-    }
-
-    const readableRuns = rawLatin.match(/[A-Za-z0-9 .,!?:;'"()\/\-]{8,}/g);
-    if (readableRuns) {
-      const filtered = readableRuns
-        .map((s) => s.trim())
-        .filter(
-          (s) =>
-            !s.startsWith('/') &&
-            !s.includes('obj') &&
-            !s.includes('endobj') &&
-            !s.includes('xref') &&
-            !s.includes('Catalog')
-        );
-      if (filtered.length > 0) {
-        textChunks.push(filtered.join(' '));
-      }
-    }
-  }
-
-  return textChunks
-    .join('\n\n')
-    .replace(/[ \t]+/g, ' ')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
+  const extracted = extraction.output.toString('utf8');
+  const pages = extracted
+    .replace(/\r\n/g, '\n')
+    .split('\f')
+    .map((page, index) => ({ page: index + 1, text: page.replace(/[ \t]+\n/g, '\n').trim() }))
+    .filter((page) => page.text.length > 0)
+    .map((page) => `[Page ${page.page}]\n${page.text}`);
+  const text = pages.join('\n\n').replace(/\n{3,}/g, '\n\n').trim();
+  const pageCount = extracted.split('\f').length - (extracted.endsWith('\f') ? 1 : 0);
+  const reachedPageLimit = pageCount >= MAX_PDF_PAGES;
+  return extraction.outputLimitReached || reachedPageLimit
+    ? `${text}\n\n[PDF extraction was limited by the configured page or output cap.]`.trim()
+    : text;
 }
 
 /**
@@ -231,19 +179,20 @@ export function extractTextFromDocx(buffer: Buffer): string {
 export class DocumentReaderPlugin implements IPlugin {
   name = 'DocumentReader';
   version = '1.0.0';
-  description = 'Reads and summarizes documents (PDF, DOCX, TXT, CSV) sent to the bot or quoted in chat';
+  description = 'Reads and summarizes PDF, DOCX, TXT, CSV, TSV, JSON, and Markdown files sent to the bot or quoted in chat';
 
   tools: BotTool[] = [
     {
       name: 'read_document',
       description:
-        'Reads, parses, and extracts text content from an attached or quoted document (PDF, DOCX, TXT, CSV) so the bot can answer questions, summarize, or analyze the file.',
+        'Reads text from an attached or quoted PDF, DOCX, TXT, CSV, TSV, JSON, or Markdown file so the bot can answer questions or summarize it. PDF extraction supports normal text PDFs; scanned image-only pages need OCR and will be reported as unreadable.',
       parameters: {
         type: 'object',
         properties: {
           query: {
             type: 'string',
             description: 'Optional question, query, or topic to focus on when reviewing the document content.',
+            maxLength: 1000,
           },
         },
       },
@@ -311,7 +260,7 @@ export class DocumentReaderPlugin implements IPlugin {
 
           if (lowerName.endsWith('.pdf') || mimetype.includes('pdf')) {
             console.log(`[DocumentReader] Extracting text from PDF (${buffer.length} bytes)...`);
-            extractedText = extractTextFromPdf(buffer);
+            extractedText = await extractTextFromPdf(buffer);
           } else if (lowerName.endsWith('.docx') || mimetype.includes('word') || mimetype.includes('officedocument')) {
             console.log(`[DocumentReader] Extracting text from DOCX (${buffer.length} bytes)...`);
             extractedText = extractTextFromDocx(buffer);
@@ -326,13 +275,16 @@ export class DocumentReaderPlugin implements IPlugin {
             console.log(`[DocumentReader] Reading text file (${buffer.length} bytes)...`);
             extractedText = buffer.toString('utf-8');
           } else {
-            // General fallback: attempt UTF-8 text decode, otherwise PDF-like extraction
+            // General fallback is limited to readable text; binary files are never guessed to be PDFs.
             const asUtf8 = buffer.toString('utf-8');
             const nonPrintable = asUtf8.slice(0, 500).replace(/[\x20-\x7E\t\n\r]/g, '').length;
             if (nonPrintable < 30) {
               extractedText = asUtf8;
             } else {
-              extractedText = extractTextFromPdf(buffer);
+              return {
+                success: false,
+                message: `The file format for "${fileName}" is not supported. Send a PDF, DOCX, TXT, CSV, TSV, JSON, or Markdown file.`,
+              };
             }
           }
 
@@ -343,8 +295,8 @@ export class DocumentReaderPlugin implements IPlugin {
             };
           }
 
-          // Truncate to first 3000 chars to stay within token budget
-          const MAX_CHARS = 3000;
+          // Bound the extracted context so it fits alongside the prompt and answer.
+          const MAX_CHARS = MAX_DOCUMENT_TEXT_CHARS;
           const isTruncated = extractedText.length > MAX_CHARS;
           const finalData = isTruncated ? extractedText.slice(0, MAX_CHARS) : extractedText;
 
@@ -354,14 +306,14 @@ export class DocumentReaderPlugin implements IPlugin {
             success: true,
             message: `Document "${fileName}" read successfully. Extracted ${finalData.length} characters of content${
               args.query ? ` for query: "${args.query}"` : ''
-            }.${isTruncated ? ' (Content truncated to first 3000 chars to fit token limit)' : ''}`,
+            }.${isTruncated ? ` (Content truncated to first ${MAX_CHARS.toLocaleString()} chars to fit token limit)` : ''}`,
             data: finalData,
           };
         } catch (err: any) {
           console.error('[DocumentReader] Error processing document:', err);
           return {
             success: false,
-            message: `Failed to read document: ${err.message}`,
+            message: 'I could not read that document right now. Please try sending it again or use a text-based copy.',
           };
         }
       },

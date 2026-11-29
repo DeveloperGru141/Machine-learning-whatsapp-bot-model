@@ -268,9 +268,11 @@ export class PluginRegistry {
     const hasPhoneNumber = /\+?\d[\d\s-]{7,}\d/.test(userMessage);
     const dispatchVerb = /\b(?:send|message|msg|text|dm|tell|deliver|ping|inform|notify|write|forward|relay|holla|reach|alert|greet)\b/.test(text);
     const namedRecipientCue = /\b(?:to\s+(?:him|her|them|someone|my friend|my boss|[\p{L}][\p{L}'-]{1,})|him|her|them|someone|my friend|my boss)\b/iu.test(userMessage) ||
-      /\b(?:message|msg|text|dm|ping)\s+(?!me\b|us\b|what\b|why\b|how\b)([\p{L}][\p{L}'-]{1,})/iu.test(userMessage);
+      /\b(?:message|msg|text|dm|ping)\s+(?!me\b|us\b|what\b|why\b|how\b)([\p{L}][\p{L}'-]{1,})/iu.test(userMessage) ||
+      /\b(?:send|message|msg|text|dm|tell|ping|notify|forward)\s+(?:(?:a|the)\s+)?(?:(?:message|text|dm)\s+)?(?!me\b|us\b|what\b|why\b|how\b)([\p{L}][\p{L}'-]{1,})\s+(?:(?:a|the)\s+)?(?:message|text|dm|saying|that|this|to)\b/iu.test(userMessage);
+    const explicitlyNamesContactSend = /\bcontact[ _-]*send\b/i.test(userMessage);
     const asksToSendContact = !asksToMessageGroup && !(asksGroupMotivation && asksAllGroups) && (
-      dispatchVerb && (hasPhoneNumber || namedRecipientCue)
+      explicitlyNamesContactSend || (dispatchVerb && (hasPhoneNumber || namedRecipientCue))
     ) && !/\b(?:contact card|vcard|vcf|export contacts)\b/.test(text);
     const asksToSaveContact = /\b(?:save|add|store|create)\b/.test(text) && /\b(?:contact|number|phone)\b/.test(text);
     const asksToLookupContact = !asksToSendContact && /\b(?:find|search|lookup|look up|show|get|check|who is|what is)\b/.test(text) &&
@@ -536,6 +538,7 @@ export class PluginRegistry {
   }
 
   public static readonly ALIAS_MAP: Record<string, string> = {
+    contact_send: 'send_message_to_contact',
     send_message: 'send_message_to_contact',
     message_contact: 'send_message_to_contact',
     send_dm: 'send_message_to_contact',
@@ -637,7 +640,10 @@ export class PluginRegistry {
       return await tool.execute(args, context);
     } catch (err: any) {
       console.error(`[PluginRegistry] Error executing tool "${resolvedName}":`, err);
-      return { success: false, message: `Execution failed: ${err.message}` };
+      return {
+        success: false,
+        message: 'The requested action could not be completed right now. Please try again shortly.',
+      };
     }
   }
 }

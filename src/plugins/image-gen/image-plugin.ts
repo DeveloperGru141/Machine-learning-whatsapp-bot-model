@@ -24,6 +24,24 @@ function detectImageMime(buffer: Buffer): string | undefined {
   return undefined;
 }
 
+function canRetryWithAutomaticProvider(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const details = error as {
+    name?: string;
+    message?: string;
+    httpResponse?: { status?: number };
+    status?: number;
+    statusCode?: number;
+  };
+  if (details.name === 'AbortError' || details.name === 'TimeoutError') return false;
+
+  const status = details.httpResponse?.status ?? details.status ?? details.statusCode;
+  if ([400, 404, 422, 429, 500, 502, 503, 504].includes(Number(status))) return true;
+  return /provider.{0,40}(?:unavailable|unsupported|not available|not support)|(?:unsupported|not available).{0,40}provider/i.test(
+    details.message || ''
+  );
+}
+
 /** Call the supported Hugging Face text-to-image API and validate its binary output. */
 export async function requestGeneratedImage(
   client: ImageInferenceClient,
@@ -31,7 +49,7 @@ export async function requestGeneratedImage(
   options: { model?: string; provider?: string; signal?: AbortSignal } = {}
 ): Promise<Buffer> {
   const model = (options.model || config.huggingface.model).trim();
-  const provider = (options.provider || config.huggingface.provider).trim();
+  const provider = (options.provider || config.huggingface.provider).trim() || 'auto';
   if (!model) throw new Error('No Hugging Face image model is configured.');
 
   const image = await client.textToImage(
@@ -40,16 +58,28 @@ export async function requestGeneratedImage(
       provider: provider as InferenceProviderOrPolicy,
       inputs: prompt,
     },
-    { signal: options.signal || AbortSignal.timeout(IMAGE_REQUEST_TIMEOUT_MS) }
+    {
+      signal: options.signal || AbortSignal.timeout(IMAGE_REQUEST_TIMEOUT_MS),
+      // The SDK otherwise retries every 503 recursively with no retry limit, which can
+      // pin the request until its timeout and prevent our provider fallback from running.
+      retry_on_error: false,
+    }
   );
 
-  if (!(image instanceof Blob)) throw new Error('The image provider returned an invalid image response.');
-  if (image.size <= 0) throw new Error('The image provider returned an empty image.');
-  if (image.size > MAX_IMAGE_BYTES) throw new Error('The generated image exceeds the 20 MB send limit.');
+  const imageBlob = image as Blob | undefined;
+  if (
+    !imageBlob ||
+    typeof imageBlob.arrayBuffer !== 'function' ||
+    !Number.isFinite(imageBlob.size)
+  ) {
+    throw new Error('The image provider returned an invalid image response.');
+  }
+  if (imageBlob.size <= 0) throw new Error('The image provider returned an empty image.');
+  if (imageBlob.size > MAX_IMAGE_BYTES) throw new Error('The generated image exceeds the 20 MB send limit.');
 
-  const buffer = Buffer.from(await image.arrayBuffer());
+  const buffer = Buffer.from(await imageBlob.arrayBuffer());
   const detectedMime = detectImageMime(buffer);
-  const declaredMime = image.type.toLowerCase().split(';', 1)[0];
+  const declaredMime = (imageBlob.type || '').toLowerCase().split(';', 1)[0];
   if (!detectedMime || (declaredMime.startsWith('image/') && declaredMime !== detectedMime)) {
     throw new Error('The image provider returned unsupported or invalid image data.');
   }
@@ -69,7 +99,7 @@ export class ImageGenPlugin implements IPlugin {
     {
       name: 'generate_image',
       description:
-        'Generates an image from the requested visual description using the configured FLUX.1 text-to-image model, then sends it in WhatsApp. Use for requests to draw, generate, create, show, or make a picture or image.',
+        'Generates an image from the requested visual description using the configured Hugging Face model, then sends it in WhatsApp. Automatic provider routing is the default; provider availability failures may retry through automatic routing. Use for requests to draw, generate, create, show, or make a picture or image.',
       parameters: {
         type: 'object',
         properties: {
@@ -105,11 +135,18 @@ export class ImageGenPlugin implements IPlugin {
         }
 
         const model = config.huggingface.model.trim();
-        const provider = config.huggingface.provider.trim();
+        const provider = config.huggingface.provider.trim() || 'auto';
         try {
           console.log(`[ImageGen] Generating ${model} image via ${provider} for: "${rawPrompt.slice(0, 80)}..."`);
           const client = this.createInferenceClient(hfToken);
-          const imageBuffer = await requestGeneratedImage(client, rawPrompt, { model, provider });
+          let imageBuffer: Buffer;
+          try {
+            imageBuffer = await requestGeneratedImage(client, rawPrompt, { model, provider });
+          } catch (providerError) {
+            if (provider === 'auto' || !canRetryWithAutomaticProvider(providerError)) throw providerError;
+            console.warn(`[ImageGen] Configured provider ${provider} failed; retrying with automatic provider routing.`);
+            imageBuffer = await requestGeneratedImage(client, rawPrompt, { model, provider: 'auto' });
+          }
           const sendResult = await ctx.sendImage(imageBuffer, args.caption?.trim() || `🎨 ${rawPrompt}`);
           if (!sendResult?.key?.id) {
             return {

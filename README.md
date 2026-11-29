@@ -33,6 +33,7 @@ A TypeScript WhatsApp bot built with Baileys, an LLM agent, modular tools, and a
 
 - Node.js 22.5 or later.
 - npm.
+- Poppler `pdftotext` for PDF extraction when running outside the provided Docker image (the Dockerfile installs it).
 - Python is only needed for the optional data scripts; the npm scripts use `uv`.
 
 ## Setup

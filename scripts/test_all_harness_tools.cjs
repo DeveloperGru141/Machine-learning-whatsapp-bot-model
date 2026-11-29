@@ -142,6 +142,16 @@ async function main() {
   assert(aliasRes.success, 'Alias send_message should resolve and succeed');
   console.log('✅ Alias send_message -> send_message_to_contact verified');
 
+  mockSent.length = 0;
+  const contactSendAliasRes = await pluginRegistry.executeTool(
+    'contact_send',
+    { recipient: '+2349131918009', message: 'Contact-send alias test message' },
+    mockContext
+  );
+  assert(contactSendAliasRes.success, 'contact_send should resolve directly to the sender tool');
+  assert(mockSent.length > 0, 'contact_send must dispatch rather than return a contact lookup result');
+  console.log('✅ Alias contact_send -> send_message_to_contact verified');
+
   // Owner messages can arrive under a LID even though BOT_OWNERS stores the phone JID.
   const configuredPhoneOwner = config.bot.owners.find((jid) => !jid.endsWith('@lid'));
   assert(Boolean(configuredPhoneOwner), 'A phone owner must be configured for the LID alias check');
