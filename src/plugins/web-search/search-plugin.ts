@@ -469,6 +469,15 @@ export class WebSearchPlugin implements IPlugin {
                 };
               }
             } catch {}
+
+            // Stable general-knowledge requests belong to the LLM's existing context.
+            // Do not fall through to Brave, DuckDuckGo, news RSS, Wikipedia, or other
+            // network sources when the intent classifier says a live lookup is unnecessary.
+            return {
+              success: true,
+              message: `[No live web lookup was run for "${rawQuery}" because this is not a current or explicitly online request. Answer directly from model knowledge; do not claim a search was performed.]`,
+              evidence: { kind: 'static' },
+            };
           }
 
           // Auto-detect football score queries: delegate to football score engine
@@ -620,63 +629,6 @@ export class WebSearchPlugin implements IPlugin {
               };
             }
           } catch {}
-
-          // Static encyclopedic fallbacks are not acceptable evidence for changing facts.
-          if (!requiresLiveLookup) {
-            // 4. Fallback: Wikipedia REST summary
-            try {
-              const cleanTopic = rawQuery.replace(/^(who is|what is|whats the|define|tell me about)\s+/i, '').trim();
-              const wikiRes = await fetch(
-                `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(cleanTopic)}`,
-                {
-                  headers: { 'User-Agent': 'WhatsAppBot/1.0' },
-                  signal: AbortSignal.timeout(3000),
-                }
-              );
-              if (wikiRes.ok) {
-                const wikiData = (await wikiRes.json()) as any;
-                if (wikiData.extract) {
-                  return {
-                    success: true,
-                    message: `Wikipedia Summary for "${cleanTopic}":\n${wikiData.extract}`,
-                    data: [wikiData.extract],
-                  };
-                }
-              }
-            } catch {}
-
-            // 5. Fallback: DuckDuckGo Instant Answer API
-            try {
-              const encodedQuery = encodeURIComponent(rawQuery);
-              const url = `https://api.duckduckgo.com/?q=${encodedQuery}&format=json&no_html=1&skip_disambig=1`;
-              const res = await fetch(url, {
-                headers: { 'User-Agent': 'WhatsAppBot/1.0' },
-                signal: AbortSignal.timeout(3000),
-              });
-
-              if (res.ok) {
-                const data = (await res.json()) as any;
-                const results: string[] = [];
-
-                if (data.AbstractText) results.push(data.AbstractText);
-                if (data.Answer) results.push(data.Answer);
-
-                if (Array.isArray(data.RelatedTopics)) {
-                  for (const topic of data.RelatedTopics.slice(0, 3)) {
-                    if (topic.Text) results.push(topic.Text);
-                  }
-                }
-
-                if (results.length > 0) {
-                  return {
-                    success: true,
-                    message: `Search Summary for "${rawQuery}":\n${results.join('\n')}`,
-                    data: results,
-                  };
-                }
-              }
-            } catch {}
-          }
 
           // Safe, anti-hallucination termination
           return {

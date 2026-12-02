@@ -56,6 +56,29 @@ export function formatPhoneNumberForPairing(num: string): string {
   return normalizePhoneNumber(num);
 }
 
+type SessionKeyStore = { set: (data: any) => Promise<void> | void };
+
+/** Persist a complete session bundle after any auth-key category changes. */
+export function attachSessionKeyBackupHook(
+  keyStore: SessionKeyStore,
+  isRegistered: () => boolean,
+  onUpdated: () => void,
+  onWriteStarted: (write: Promise<void>) => void = () => {},
+  onWriteFinished: (write: Promise<void>) => void = () => {}
+): void {
+  const persistKeys = keyStore.set.bind(keyStore);
+  keyStore.set = async (data: any) => {
+    const write = Promise.resolve(persistKeys(data));
+    onWriteStarted(write);
+    try {
+      await write;
+    } finally {
+      onWriteFinished(write);
+    }
+    if (data && Object.keys(data).length > 0 && isRegistered()) onUpdated();
+  };
+}
+
 // A fixed local pairing code keeps the localhost attempt easy to follow while
 // Baileys re-establishes its short-lived unlinked socket.
 const CUSTOM_PAIRING_CODE = 'ADEM1234';
@@ -123,6 +146,9 @@ export class WhatsAppClient {
   > = new Map();
   private lastStickerReplyTime: Map<string, number> = new Map();
   private pairingPhoneOverride: string | null = null;
+  private shuttingDown = false;
+  private pendingSessionKeyWrites = new Set<Promise<void>>();
+  private persistCurrentCredentials: (() => Promise<void>) | null = null;
 
   public recordDeliveryStatus(msgId: string, recipientJid: string, statusNum: number): void {
     if (!msgId || statusNum < 2) return;
@@ -770,14 +796,14 @@ export class WhatsAppClient {
     return undefined;
   }
 
-  public async autoBackupSessionToRender(): Promise<void> {
-    if (this.sessionBundleInvalidated || !this.authenticatedSocketOpen) return;
+  public async autoBackupSessionToRender(force = false): Promise<boolean> {
+    if (this.sessionBundleInvalidated || (!force && (!this.authenticatedSocketOpen || this.shuttingDown))) return false;
     if (this.backupInFlight) {
       this.backupQueued = true;
-      return;
+      return false;
     }
     const sinceLast = Date.now() - this.lastBackupAt;
-    if (sinceLast < WhatsAppClient.BACKUP_MIN_INTERVAL_MS) {
+    if (!force && sinceLast < WhatsAppClient.BACKUP_MIN_INTERVAL_MS) {
       if (!this.backupQueued) {
         this.backupQueued = true;
         const t = setTimeout(() => {
@@ -786,11 +812,11 @@ export class WhatsAppClient {
         }, WhatsAppClient.BACKUP_MIN_INTERVAL_MS - sinceLast + 250);
         t.unref();
       }
-      return;
+      return false;
     }
 
     const credsFile = path.join(config.paths.sessions, 'creds.json');
-    if (!fs.existsSync(credsFile)) return;
+    if (!fs.existsSync(credsFile)) return false;
 
     this.backupInFlight = true;
     try {
@@ -798,10 +824,10 @@ export class WhatsAppClient {
       try {
         rawCreds = JSON.parse(fs.readFileSync(credsFile, 'utf8'));
       } catch {
-        return;
+        return false;
       }
       const isFullyPaired = Boolean(rawCreds?.registered === true || (rawCreds?.me?.id && !rawCreds?.pairingEphemeralKeyPair));
-      if (!isFullyPaired) return;
+      if (!isFullyPaired) return false;
 
       const zlib = await import('zlib');
       const allFiles = fs.readdirSync(config.paths.sessions);
@@ -839,7 +865,7 @@ export class WhatsAppClient {
 
       if (!filesMap['creds.json'] || filesMap['creds.json'].trim().length < 50) {
         console.warn('[WhatsAppClient] Refusing to backup session: creds.json is empty or incomplete.');
-        return;
+        return false;
       }
 
       const build = (): string => zlib.gzipSync(Buffer.from(JSON.stringify(filesMap), 'utf8'), { level: 9 }).toString('base64');
@@ -856,7 +882,7 @@ export class WhatsAppClient {
       if (bundle.length > WhatsAppClient.SESSION_BUNDLE_MAX_B64_CHARS) {
         console.warn(`[WhatsAppClient] Session backup skipped: bundle exceeds the safe persistence limit (${bundle.length}b).`);
         this.lastBackupAt = Date.now();
-        return;
+        return false;
       }
 
       // Persist bundle to the database store. The helper reports failures so
@@ -865,7 +891,7 @@ export class WhatsAppClient {
 
       const crypto = await import('crypto');
       const hash = crypto.createHash('sha1').update(bundle).digest('hex');
-      if (hash === this.lastBackupHash) return;
+      if (hash === this.lastBackupHash) return true;
 
       // Turso is the authoritative durable store. Avoid Render env-var writes
       // on every credential update: the service has a hard env-var cap, and
@@ -887,7 +913,7 @@ export class WhatsAppClient {
             this.scheduleSessionRepairModeFinalizeRetry();
           }
         }
-        return;
+        return true;
       }
       if (!databaseSaved) {
         console.warn('[WhatsAppClient] Database session backup failed; checking the configured recovery fallback.');
@@ -895,7 +921,7 @@ export class WhatsAppClient {
       if (!databaseSaved && config.turso.databaseUrl) {
         console.error('[WhatsAppClient] Turso is configured but did not confirm the session write; skipping Render env-var mutation and scheduling a database retry.');
         this.queueSessionBackupRetry();
-        return;
+        return false;
       }
 
       const apiKey = process.env.RENDER_API_KEY;
@@ -903,14 +929,14 @@ export class WhatsAppClient {
         console.warn('[WhatsAppClient] Render session backup skipped: RENDER_API_KEY is not configured.');
         if (!databaseSaved && config.turso.databaseUrl) this.queueSessionBackupRetry();
         else this.lastBackupAt = Date.now();
-        return;
+        return false;
       }
       const serviceId = process.env.RENDER_SERVICE_ID?.trim() || '';
       if (!serviceId) {
         console.warn('[WhatsAppClient] Render session backup skipped: RENDER_SERVICE_ID is not configured.');
         if (!databaseSaved && config.turso.databaseUrl) this.queueSessionBackupRetry();
         else this.lastBackupAt = Date.now();
-        return;
+        return false;
       }
       const envVarsUrl = `https://api.render.com/v1/services/${serviceId}/env-vars`;
       const headers = {
@@ -1002,12 +1028,15 @@ export class WhatsAppClient {
             this.scheduleSessionRepairModeFinalizeRetry();
           }
         }
+        return true;
       } else {
         this.queueSessionBackupRetry();
+        return false;
       }
     } catch (err: any) {
       console.warn('[WhatsAppClient] Auto backup to Render failed:', err.message);
       this.queueSessionBackupRetry();
+      return false;
     } finally {
       this.backupInFlight = false;
       if (this.backupQueued) {
@@ -1017,6 +1046,50 @@ export class WhatsAppClient {
         t.unref();
       }
     }
+  }
+
+  /** Stop reconnects and flush the latest registered auth state before a service exit. */
+  public async flushSessionBeforeShutdown(): Promise<void> {
+    const registered = this.isRegistered();
+    this.shuttingDown = true;
+    this.cancelReconnect();
+    this.stopKeepAlive();
+    this.stopUnrepliedScanner();
+
+    const activeSocket = this.sock;
+    this.sock = null;
+    if (activeSocket) {
+      try {
+        activeSocket.ev.removeAllListeners('connection.update');
+        activeSocket.ev.removeAllListeners('creds.update');
+        activeSocket.end(undefined);
+      } catch {}
+    }
+    this.authenticatedSocketOpen = false;
+    if (!registered || this.sessionBundleInvalidated) return;
+
+    const keyWriteDeadline = Date.now() + 8_000;
+    while (this.pendingSessionKeyWrites.size > 0 && Date.now() < keyWriteDeadline) {
+      await Promise.race([
+        Promise.allSettled([...this.pendingSessionKeyWrites]),
+        new Promise((resolve) => setTimeout(resolve, 100)),
+      ]);
+    }
+    if (this.pendingSessionKeyWrites.size > 0) {
+      throw new Error('WhatsApp auth-key writes did not finish before shutdown.');
+    }
+
+    await this.persistCurrentCredentials?.();
+    const backupDeadline = Date.now() + 8_000;
+    while (this.backupInFlight && Date.now() < backupDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    if (this.backupInFlight) throw new Error('An earlier session backup is still in progress.');
+
+    this.backupQueued = false;
+    this.lastBackupAt = 0;
+    const persisted = await this.autoBackupSessionToRender(true);
+    if (!persisted) throw new Error('No durable store confirmed the current WhatsApp session backup.');
   }
 
   public isSocketOpen(): boolean {
@@ -1032,6 +1105,7 @@ export class WhatsAppClient {
   }
 
   private scheduleReconnect(delayMs: number): void {
+    if (this.shuttingDown) return;
     if (this.reconnectTimer) {
       console.log('[WhatsAppClient] Reconnect already scheduled; ignoring duplicate close event.');
       return;
@@ -1046,6 +1120,7 @@ export class WhatsAppClient {
   }
 
   public async start(): Promise<void> {
+    if (this.shuttingDown) return;
     if (this.isConnecting) {
       console.log('[WhatsAppClient] Connection attempt already in progress, skipping duplicate invocation.');
       return;
@@ -1137,19 +1212,16 @@ export class WhatsAppClient {
       }
 
       const { state, saveCreds } = await useMultiFileAuthState(config.paths.sessions);
-      // Persist contact privacy tokens and LID mappings after Baileys writes them.
-      // These key-store updates do not emit `creds.update`, so without this hook
-      // newly learned trust data would be lost on the next ephemeral-container restart.
-      const persistSignalKeys = state.keys.set.bind(state.keys);
-      state.keys.set = async (data) => {
-        await persistSignalKeys(data);
-        if (
-          Object.keys(data).some((category) => category === 'tctoken' || category === 'lid-mapping') &&
-          this.isRegistered()
-        ) {
-          this.autoBackupSessionToRender();
-        }
-      };
+      this.persistCurrentCredentials = saveCreds;
+      // Baileys key-store writes do not all emit `creds.update`. Persist the
+      // complete bundle after any auth-key category changes, including ratchets.
+      attachSessionKeyBackupHook(
+        state.keys,
+        () => this.isRegistered(),
+        () => { void this.autoBackupSessionToRender(); },
+        (write) => { this.pendingSessionKeyWrites.add(write); },
+        (write) => { this.pendingSessionKeyWrites.delete(write); }
+      );
       // Keep the live WhatsApp version as the source of truth. A short-lived
       // verified cache also lets pairing proceed during temporary sw.js rate limits;
       // the cache is limited to one hour for unregistered pairing attempts.

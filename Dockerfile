@@ -4,11 +4,11 @@ FROM node:22-bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 \
     python3-pip \
+    fonts-dejavu-core \
     ffmpeg \
     poppler-utils \
     ca-certificates \
     curl \
-    && pip3 install --no-cache-dir --break-system-packages edge-tts==7.3.1 yt-dlp==2026.10.26 \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
@@ -16,6 +16,8 @@ WORKDIR /app
 
 # Install Node dependencies and build TypeScript
 COPY package*.json ./
+COPY requirements.txt ./
+RUN pip3 install --no-cache-dir --break-system-packages -r requirements.txt
 RUN npm ci
 
 COPY tsconfig.json ./

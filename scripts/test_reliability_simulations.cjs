@@ -150,7 +150,7 @@ async function testHarnessContinuations() {
 }
 
 async function testSessionPersistence() {
-  const [{ whatsAppClient }, { config }, { saveSessionBundleToDb, getSessionBundleFromDb, db }] = await Promise.all([
+  const [{ whatsAppClient, attachSessionKeyBackupHook }, { config }, { saveSessionBundleToDb, getSessionBundleFromDb, db }] = await Promise.all([
     import('../dist/core/client.js'),
     import('../dist/config/env.js'),
     import('../dist/memory/db.js'),
@@ -167,10 +167,31 @@ async function testSessionPersistence() {
   const previousBundle = await getSessionBundleFromDb();
   const makeBundle = (marker) => zlib.gzipSync(Buffer.from(JSON.stringify({
     'creds.json': JSON.stringify({ registered: true, me: { id: `2347058967815:${marker}@s.whatsapp.net` } }),
+    'session-1.json': JSON.stringify({ marker }),
     [`test-${marker}.json`]: JSON.stringify({ marker }),
   }))).toString('base64');
 
   try {
+    let registeredForKeyWrites = true;
+    let keyBackupRequests = 0;
+    const pendingKeyWrites = new Set();
+    const keyStore = { set: async () => {} };
+    attachSessionKeyBackupHook(
+      keyStore,
+      () => registeredForKeyWrites,
+      () => { keyBackupRequests++; },
+      (write) => pendingKeyWrites.add(write),
+      (write) => pendingKeyWrites.delete(write)
+    );
+    await keyStore.set({ session: { peer: { key: 'latest-ratchet' } } });
+    assert.equal(keyBackupRequests, 1, 'Every persisted auth key category, including session ratchets, must queue a backup.');
+    assert.equal(pendingKeyWrites.size, 0, 'Completed key writes must be removed from the shutdown wait set.');
+    await keyStore.set({});
+    assert.equal(keyBackupRequests, 1, 'Empty key updates must not queue a backup.');
+    registeredForKeyWrites = false;
+    await keyStore.set({ 'pre-key': { peer: { key: 'unlinked' } } });
+    assert.equal(keyBackupRequests, 1, 'Unlinked pairing state must not replace a registered-session backup.');
+
     assert.strictEqual(await saveSessionBundleToDb(''), false, 'Empty session bundles must not be reported as saved');
     db.prepare = () => { throw new Error('simulated database write failure'); };
     assert.strictEqual(await saveSessionBundleToDb(makeBundle('failure')), false, 'Database write errors must be observable');
@@ -228,7 +249,16 @@ async function testSessionPersistence() {
     assert.strictEqual(renderRequests.length, 0, 'Turso failures must not mutate Render env vars');
     global.setTimeout = originalSetTimeout;
     global.fetch = originalFetch;
-    console.log('✅ Session persistence: write failures are observable, ratchets are retained, and Turso outranks stale deploy snapshots');
+    db.prepare = originalPrepare;
+
+    // Shutdown must bypass the normal backup cooldown and persist the latest files.
+    whatsAppClient.lastBackupHash = '';
+    whatsAppClient.lastBackupAt = Date.now();
+    await whatsAppClient.flushSessionBeforeShutdown();
+    const shutdownBundle = await getSessionBundleFromDb();
+    assert(shutdownBundle, 'Graceful shutdown must flush the authenticated session to durable storage.');
+    assert(whatsAppClient.lastBackupHash, 'A successful shutdown flush must update the durable checkpoint.');
+    console.log('✅ Session persistence: all key writes queue backups, shutdown flushes latest state, and Turso outranks stale deploy snapshots');
   } finally {
     global.setTimeout = originalSetTimeout;
     global.fetch = originalFetch;

@@ -13,6 +13,7 @@ const scripts = [
   'test_new_helper_features.cjs',
   'scripts/test_websearch_image_harness.cjs',
   'scripts/test_document_reader.cjs',
+  'scripts/test_pdf_creation.cjs',
   'scripts/test_tool_integrity.cjs',
   'scripts/test_all_harness_tools.cjs',
   'scripts/test_reliability_simulations.cjs',

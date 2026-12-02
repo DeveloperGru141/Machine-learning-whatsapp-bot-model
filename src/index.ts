@@ -18,6 +18,7 @@ import { webSearchPlugin } from './plugins/web-search/search-plugin.js';
 import { videoDownloaderPlugin } from './plugins/video-downloader/video-plugin.js';
 import { groupAdminPlugin } from './plugins/group-admin/admin-plugin.js';
 import { documentReaderPlugin } from './plugins/document-reader/document-plugin.js';
+import { pdfCreationPlugin } from './plugins/pdf/pdf-plugin.js';
 import { schedulerPlugin } from './plugins/scheduler/scheduler-plugin.js';
 import { linkSummarizerPlugin } from './plugins/link-summarizer/link-plugin.js';
 import { conversationExportPlugin } from './plugins/export/export-plugin.js';
@@ -726,23 +727,31 @@ const cleanupLock = () => {
   } catch {}
 };
 
-const gracefulShutdown = (signal: string) => {
+let shutdownStarted = false;
+const gracefulShutdown = async (signal: string) => {
+  if (shutdownStarted) return;
+  shutdownStarted = true;
   console.log(`\n🛑 [${signal}] Shutting down ${config.bot.name} gracefully...`);
-  cleanupLock();
+  const forceExit = setTimeout(() => {
+    console.error('[Shutdown] Session flush exceeded the shutdown grace period; exiting so the platform can replace this instance.');
+    process.exit(1);
+  }, 20_000);
   try {
     healthMonitor.stopMonitoring();
     if (healthServer) healthServer.close();
-    const sock = whatsAppClient.getSocket();
-    if (sock && (sock as any).ws) {
-      (sock as any).ws.close();
-    }
-  } catch {}
-  process.exit(0);
+    await whatsAppClient.flushSessionBeforeShutdown();
+  } catch (err: any) {
+    console.error(`[Shutdown] Could not confirm a final WhatsApp session backup: ${err?.message || err}`);
+  } finally {
+    clearTimeout(forceExit);
+    cleanupLock();
+    process.exit(0);
+  }
 };
 
 process.on('exit', cleanupLock);
-process.on('SIGINT', () => gracefulShutdown('SIGINT'));
-process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => { void gracefulShutdown('SIGINT'); });
+process.on('SIGTERM', () => { void gracefulShutdown('SIGTERM'); });
 
 async function bootstrap() {
   console.log('==============================================');
@@ -767,6 +776,7 @@ async function bootstrap() {
   await pluginRegistry.registerPlugin(videoDownloaderPlugin);
   await pluginRegistry.registerPlugin(groupAdminPlugin);
   await pluginRegistry.registerPlugin(documentReaderPlugin);
+  await pluginRegistry.registerPlugin(pdfCreationPlugin);
   await pluginRegistry.registerPlugin(schedulerPlugin);
   await pluginRegistry.registerPlugin(linkSummarizerPlugin);
   await pluginRegistry.registerPlugin(conversationExportPlugin);

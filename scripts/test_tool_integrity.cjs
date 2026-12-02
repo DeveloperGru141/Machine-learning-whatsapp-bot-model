@@ -24,6 +24,8 @@ async function main() {
     import('../dist/config/env.js'),
     import('../dist/agent/harness.js'),
   ]);
+  const { requiresCurrentWebEvidence } = await import('../dist/agent/query-intent.js');
+  const { contactService } = await import('../dist/memory/contact-service.js');
 
   await initDatabase();
   const suffix = `${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
@@ -150,6 +152,11 @@ async function main() {
     }],
   });
   const chatJid = `routing-test-${suffix}@s.whatsapp.net`;
+  assert.equal(requiresCurrentWebEvidence('Who is William Shakespeare?'), false, 'Stable biographical knowledge should stay with the model.');
+  assert.equal(requiresCurrentWebEvidence('Explain price elasticity.'), false, 'A stable explanation containing “price” should not trigger live search.');
+  assert.equal(requiresCurrentWebEvidence('What is the latest price of Bitcoin?'), true, 'A volatile current price requires live evidence.');
+  assert.equal(requiresCurrentWebEvidence('Search the web for the official documentation.'), true, 'An explicit online lookup should use web search.');
+  assert.equal(requiresCurrentWebEvidence('Search my contacts for Alex.'), false, 'An internal contact search must not route to the web.');
   const namesFor = async (message) => (await pluginRegistry.getRelevantToolDefinitions(message, false, chatJid))
     .map((tool) => tool.function.name);
   assert((await namesFor('yes')).includes('send_message_to_contact') === false, 'Bare yes must not expose direct message dispatch without a pending send confirmation.');
@@ -211,6 +218,10 @@ async function main() {
     VALUES (?, ?, ?, NULL, NULL, '[]', 0, 1, ?, ?)
     ON CONFLICT(jid) DO UPDATE SET display_name = excluded.display_name, updated_at = excluded.updated_at
   `).run(nearbyPhone, nearbyJid, `Zeta Nearby ${suffix}`, Date.now(), Date.now());
+  assert.equal((await contactService.findExactContactsByName(`Zeta Nearby ${suffix}`)).length, 1,
+    'An exact saved contact name should resolve inside the direct-send path.');
+  assert.equal((await contactService.findExactContactsByName('Zeta Nearby')).length, 0,
+    'A partial saved contact name must not resolve to an outbound recipient.');
   let contactDispatches = 0;
   const sendContactTool = contactPlugin.tools.find((tool) => tool.name === 'send_message_to_contact');
   const partialContactResult = await sendContactTool.execute({ recipient: 'Zeta Nearby', message: 'Do not send to a fuzzy match.' }, {

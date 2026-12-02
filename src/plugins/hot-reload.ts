@@ -17,6 +17,7 @@ export class PluginHotReloader {
     ['VideoDownloader', 'src/plugins/video-downloader/video-plugin.ts'],
     ['GroupAdminSuite', 'src/plugins/group-admin/admin-plugin.ts'],
     ['DocumentReader', 'src/plugins/document-reader/document-plugin.ts'],
+    ['PdfCreation', 'src/plugins/pdf/pdf-plugin.ts'],
     ['Scheduler', 'src/plugins/scheduler/scheduler-plugin.ts'],
     ['LinkSummarizer', 'src/plugins/link-summarizer/link-plugin.ts'],
     ['ConversationExport', 'src/plugins/export/export-plugin.ts'],

@@ -4,7 +4,7 @@ import { IPlugin, BotTool, ExecutionContext, ToolResult } from '../types.js';
 import { contactService } from '../../memory/contact-service.js';
 import { whatsAppClient } from '../../core/client.js';
 import { config } from '../../config/env.js';
-import { db, findKnownGroup, recordRelaySession } from '../../memory/db.js';
+import { db, recordRelaySession } from '../../memory/db.js';
 import { chatLogger } from '../../memory/chat-logger.js';
 import { OutboundSender } from '../../core/sender.js';
 import { antiBanEngine } from '../../security/anti-ban.js';
@@ -452,8 +452,8 @@ export class ContactPlugin implements IPlugin {
 
           // -1. Check if recipient refers to the bot's boss / owner / creator / Ademola
           const isBossRecipient =
-            /^(the\s+)?(my\s+)?(your\s+)?(boss|owner|creator|maker|developer|dev|engineer|ademola|hardez)$/i.test(rawRecipient) ||
-            /\b(your\s+boss|my\s+boss|the\s+boss|your\s+creator|the\s+creator|your\s+owner|the\s+owner|ademola)\b/i.test(rawRecipient);
+            /^(?:(?:the|my|your|bot's)\s+)?(?:boss|owner|creator|maker|developer|dev|engineer|ademola|hardez)$/i.test(rawRecipient) ||
+            /^(?:message|send (?:a )?message to)\s+(?:the\s+)?(?:bot's\s+)?(?:boss|owner|creator|ademola)$/i.test(rawRecipient);
 
           if (isBossRecipient) {
             const ownerContact = await contactService.getContact('boss');
@@ -499,19 +499,7 @@ export class ContactPlugin implements IPlugin {
             } else if (isOwner) {
               // Resolve names only when the match is unambiguous. A broad LIKE/LIMIT 1
               // lookup can silently send private text to the wrong similarly named contact.
-              const matches = await contactService.searchContacts(rawRecipient, 10);
-              const exactMatches = matches.filter((contact) =>
-                [contact.custom_name, contact.display_name]
-                  .some((name) => name?.trim().toLocaleLowerCase() === rawRecipient.toLocaleLowerCase())
-              );
-              if (exactMatches.length === 0 && matches.length > 0) {
-                const suggestions = matches.slice(0, 5).map((contact) => contact.custom_name || contact.display_name).join(', ');
-                return {
-                  success: false,
-                  message: `I found similar contact names (${suggestions}) but no exact match for “${rawRecipient}”. Please give the exact saved name or phone number so I don't message the wrong person.`,
-                };
-              }
-              const candidates = exactMatches;
+              const candidates = await contactService.findExactContactsByName(rawRecipient);
               if (candidates.length > 1) {
                 const choices = candidates.slice(0, 5).map((contact) => {
                   const display = contact.custom_name || contact.display_name;
@@ -532,6 +520,11 @@ export class ContactPlugin implements IPlugin {
                 } else {
                   targetJid = saved.jid;
                 }
+              } else {
+                return {
+                  success: false,
+                  message: `I couldn't find an exact saved contact named “${rawRecipient}”. Nothing was sent. Please provide the exact saved name or phone number.`,
+                };
               }
             }
           }
@@ -561,54 +554,9 @@ export class ContactPlugin implements IPlugin {
           }
 
           if (!targetJid) {
-            // Smart Fallback: Check if the recipient name matches a WhatsApp group!
-            const matchedGroup = await findKnownGroup(rawRecipient);
-            if (matchedGroup && ctx.sock) {
-              if (!isOwner) {
-                try {
-                  const meta = await ctx.sock.groupMetadata(matchedGroup.group_jid);
-                  const senderPhone = contactService.extractPhoneNumber(ctx.senderJid);
-                  const normalizedSender = `${ctx.senderJid.split(':')[0].split('@')[0]}@${ctx.senderJid.split('@')[1] || 's.whatsapp.net'}`;
-                  const requesterIsAdmin = meta.participants?.some((participant: any) => {
-                    const participantId = participant.id
-                      ? `${participant.id.split(':')[0].split('@')[0]}@${participant.id.split('@')[1] || 's.whatsapp.net'}`
-                      : '';
-                    const participantPhone = contactService.extractPhoneNumber(participant.id || '');
-                    const matchesRequester = participant.id === ctx.senderJid ||
-                      participantId === normalizedSender ||
-                      (senderPhone && participantPhone === senderPhone);
-                    return matchesRequester && (participant.admin === 'admin' || participant.admin === 'superadmin');
-                  });
-                  if (!requesterIsAdmin) {
-                    return { success: false, message: 'Permission denied: only the bot owner or a target-group admin can send a message there.' };
-                  }
-                } catch {
-                  return { success: false, message: 'Permission denied: target-group admin status could not be verified.' };
-                }
-              }
-              const groupSend = await ctx.sock.sendMessage(matchedGroup.group_jid, { text: cleanMessage });
-              if (!groupSend?.key?.id) {
-                return { success: false, message: `WhatsApp did not confirm the message to group "${matchedGroup.subject}".` };
-              }
-              await chatLogger.logMessage({
-                chatJid: matchedGroup.group_jid,
-                senderJid: 'bot',
-                senderName: config.bot.name,
-                isGroup: true,
-                contentType: 'text',
-                messageText: cleanMessage,
-                timestamp: Date.now(),
-              });
-              return {
-                success: true,
-                message: `✅ Message sent to group "${matchedGroup.subject}": "${cleanMessage}"`,
-                data: { groupJid: matchedGroup.group_jid, subject: matchedGroup.subject },
-              };
-            }
-
             return {
               success: false,
-              message: `Could not determine who to message. Please provide their phone number (e.g. +234 913 191 8009) or contact name.`,
+              message: `Could not determine the exact contact to message. Nothing was sent. Please provide their phone number or exact saved contact name.`,
             };
           }
 

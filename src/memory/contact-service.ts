@@ -308,6 +308,34 @@ export class ContactService {
   }
 
   /**
+   * Finds all contacts whose saved/display name exactly matches the supplied name.
+   * Outbound contact resolution uses this to avoid sending to a fuzzy partial match.
+   */
+  public async findExactContactsByName(query: string): Promise<ContactRecord[]> {
+    const clean = (query || '').trim();
+    if (!clean) return [];
+
+    try {
+      const rows = await db.prepare(`
+        SELECT * FROM contacts
+        WHERE (LOWER(TRIM(COALESCE(custom_name, ''))) = LOWER(?)
+            OR LOWER(TRIM(display_name)) = LOWER(?))
+          AND display_name != 'Crypto Boss😊'
+        ORDER BY updated_at DESC
+      `).all(clean, clean) as unknown as ContactRecord[];
+      const unique = new Map<string, ContactRecord>();
+      for (const contact of rows) {
+        const key = contact.jid || String(contact.id);
+        if (!unique.has(key)) unique.set(key, contact);
+      }
+      return [...unique.values()];
+    } catch (err) {
+      console.error('[ContactService] Error in exact name lookup:', err);
+      return [];
+    }
+  }
+
+  /**
    * Searches for a contact by phone number, JID, or name.
    */
   public async getContact(query: string): Promise<ContactRecord | null> {

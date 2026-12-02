@@ -1,4 +1,5 @@
 import { IPlugin, BotTool, ExecutionContext, ToolResult } from './types.js';
+import { isDirectContactSendRequest, requiresCurrentWebEvidence } from '../agent/query-intent.js';
 
 export class PluginRegistry {
   private plugins: Map<string, IPlugin> = new Map();
@@ -225,29 +226,9 @@ export class PluginRegistry {
     }
     if (explicitlyAsksToPost && /\bmeme\b/.test(text)) selected.add('post_channel_meme');
 
-    // 3. Web Search & Live Info
-    if (
-      text.includes('search') ||
-      text.includes('google') ||
-      text.includes('price') ||
-      text.includes('who is') ||
-      text.includes('who won') ||
-      text.includes('weather') ||
-      text.includes('score') ||
-      text.includes('match') ||
-      text.includes('news') ||
-      text.includes('latest') ||
-      text.includes('current') ||
-      text.includes('update on') ||
-      text.includes('this season') ||
-      text.includes('season to date') ||
-      text.includes('so far this season') ||
-      text.includes('goals scored') ||
-      text.includes('how many goals') ||
-      text.includes('scored this season') ||
-      text.includes('current stats') ||
-      text.includes('latest stats')
-    ) {
+    // 3. Web Search & Live Info: only volatile facts or an explicit web lookup.
+    const directContactSend = isDirectContactSendRequest(userMessage);
+    if (!directContactSend && requiresCurrentWebEvidence(userMessage)) {
       selected.add('web_search');
     }
     if (
@@ -266,14 +247,7 @@ export class PluginRegistry {
 
     // 4. Contact Management, Direct Messaging & Unreplied Catch-Up
     const hasPhoneNumber = /\+?\d[\d\s-]{7,}\d/.test(userMessage);
-    const dispatchVerb = /\b(?:send|message|msg|text|dm|tell|deliver|ping|inform|notify|write|forward|relay|holla|reach|alert|greet)\b/.test(text);
-    const namedRecipientCue = /\b(?:to\s+(?:him|her|them|someone|my friend|my boss|[\p{L}][\p{L}'-]{1,})|him|her|them|someone|my friend|my boss)\b/iu.test(userMessage) ||
-      /\b(?:message|msg|text|dm|ping)\s+(?!me\b|us\b|what\b|why\b|how\b)([\p{L}][\p{L}'-]{1,})/iu.test(userMessage) ||
-      /\b(?:send|message|msg|text|dm|tell|ping|notify|forward)\s+(?:(?:a|the)\s+)?(?:(?:message|text|dm)\s+)?(?!me\b|us\b|what\b|why\b|how\b)([\p{L}][\p{L}'-]{1,})\s+(?:(?:a|the)\s+)?(?:message|text|dm|saying|that|this|to)\b/iu.test(userMessage);
-    const explicitlyNamesContactSend = /\bcontact[ _-]*send\b/i.test(userMessage);
-    const asksToSendContact = !asksToMessageGroup && !(asksGroupMotivation && asksAllGroups) && (
-      explicitlyNamesContactSend || (dispatchVerb && (hasPhoneNumber || namedRecipientCue))
-    ) && !/\b(?:contact card|vcard|vcf|export contacts)\b/.test(text);
+    const asksToSendContact = directContactSend && !asksToMessageGroup && !(asksGroupMotivation && asksAllGroups);
     const asksToSaveContact = /\b(?:save|add|store|create)\b/.test(text) && /\b(?:contact|number|phone)\b/.test(text);
     const asksToLookupContact = !asksToSendContact && /\b(?:find|search|lookup|look up|show|get|check|who is|what is)\b/.test(text) &&
       /\b(?:contact|address book|phone number|contact details|contact info)\b/.test(text);
@@ -380,7 +354,11 @@ export class PluginRegistry {
       selected.add('summarize_link');
     }
 
-    if (text.includes('document') || text.includes('pdf') || text.includes('file') || text.includes('docx')) {
+    const asksCreatePdf =
+      /\b(?:create|make|generate|write|prepare|produce|convert|turn|export)\b[\s\S]{0,100}\b(?:pdf|portable document format)\b/i.test(userMessage) ||
+      /\b(?:pdf|portable document format)\b[\s\S]{0,100}\b(?:create|make|generate|convert|export)\b/i.test(userMessage);
+    if (asksCreatePdf) selected.add('create_pdf');
+    if (!asksCreatePdf && (text.includes('document') || text.includes('pdf') || text.includes('file') || text.includes('docx'))) {
       selected.add('read_document');
     }
 

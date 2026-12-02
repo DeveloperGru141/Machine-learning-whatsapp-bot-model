@@ -5,7 +5,7 @@ import { ExecutionContext } from '../plugins/types.js';
 import { logAutonomousAction } from '../memory/db.js';
 import { contextManager } from '../core/context-manager.js';
 import { analyticsEngine } from '../core/analytics.js';
-import { getCurrentEvidenceContext, hasFreshLiveEvidence } from './query-intent.js';
+import { getCurrentEvidenceContext, hasFreshLiveEvidence, isDirectContactSendRequest } from './query-intent.js';
 
 const EMOJI_SEQUENCE_REGEX =
   /(?:\p{Extended_Pictographic}|\p{Emoji_Presentation})(?:\uFE0F|\p{Emoji_Modifier})?(?:\u200D(?:\p{Extended_Pictographic}|\p{Emoji_Presentation})(?:\uFE0F|\p{Emoji_Modifier})?)*/gu;
@@ -360,14 +360,17 @@ export class AgentHarness {
       .slice(1, -1)
       .filter((message: any) => message.role === 'user')
       .map((message: any) => String(message.content || '').replace(/^\s*[^:\n]{1,80}:\s*/, ''));
+    const directContactSend = isDirectContactSendRequest(userMessage);
     const currentEvidenceContext = getCurrentEvidenceContext(userMessage, previousUserMessages);
-    const needsCurrentEvidence = currentEvidenceContext.required;
+    const needsCurrentEvidence = !directContactSend && currentEvidenceContext.required;
     const routedTools = await pluginRegistry.getRelevantToolDefinitions(
       needsCurrentEvidence ? `${userMessage} current latest` : userMessage,
       context.isGroup,
       context.chatJid
     );
-    const tools = needsCurrentEvidence
+    const tools = directContactSend
+      ? routedTools.filter((tool: any) => tool?.function?.name === 'send_message_to_contact')
+      : needsCurrentEvidence
       ? routedTools.filter((tool: any) => tool?.function?.name === 'web_search')
       : routedTools;
     const allowedToolNames = new Set(

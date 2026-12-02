@@ -8,7 +8,7 @@ export interface LiveEvidence {
 }
 
 const CURRENT_MARKERS =
-  /\b(?:today|yesterday|tonight|last night|right now|currently|current|latest|most recent|this season|season to date|so far this season|current season|as of now|this year|this week|this month|live score|live scores|up to date|at present|nowadays|this quarter|this fiscal year|recently|breaking|price|exchange rate|stock quote|crypto price|weather|forecast|score|scores|match result|game result|lineup|starting eleven|standings|table position|transfer fee)\b|\b(?:hoy|ayer|actualmente|actual|últim[oa]s?|esta temporada|este año|ahora mismo|últim[oa]s? datos|en vivo|aujourd'hui|actuellement|dernier(?:e|s|es)?|cette saison|cette année|maintenant|heute|aktuell|neueste|diese saison|dieses jahr|oggi|attualmente|último|atualmente|esta época|agora|сейчас|последн(?:ий|яя|ее)|текущ(?:ий|ая|ее))\b/i;
+  /\b(?:today|yesterday|tonight|last night|right now|currently|latest|most recent|this season|season to date|so far this season|current season|as of now|this year|this week|this month|live score|live scores|up to date|at present|nowadays|this quarter|this fiscal year|recently|breaking|exchange rate|stock quote|crypto price|weather|forecast)\b|\b(?:current|latest|real[- ]time)\s+(?:price|prices|score|scores|match result|game result|lineup|starting eleven|standings|table position|transfer fee|exchange rate|stock quote|crypto price)\b|\b(?:hoy|ayer|actualmente|actual|últim[oa]s?|esta temporada|este año|ahora mismo|últim[oa]s? datos|en vivo|aujourd'hui|actuellement|dernier(?:e|s|es)?|cette saison|cette année|maintenant|heute|aktuell|neueste|diese saison|dieses jahr|oggi|attualmente|último|atualmente|esta época|agora|сейчас|последн(?:ий|яя|ее)|текущ(?:ий|ая|ее))\b/i;
 
 const CURRENT_QUANTITY =
   /\b(?:how many|number of|total|current stats?|latest stats?)\b.{0,80}\b(?:goals?|points?|wins?|losses?|assists?|appearances?|scores?|matches|games|titles|records|followers|subscribers|employees|posts|views|votes|cases|deaths|population|revenue|profit|price|value)\b|\b(?:goals?|points?|assists?|appearances?)\s+(?:has|have|did)\s+[\w'-]+\s+(?:score|scored|make|made)\b|\b(?:how much is|price of|value of)\b.{0,60}\b(?:bitcoin|btc|ethereum|eth|solana|sol|stock|share|dollar|euro|naira|gold|oil)\b/i;
@@ -17,15 +17,41 @@ const CURRENT_ROLE_OR_VALUE =
   /\b(?:who is|who's|what is)\s+(?:the\s+)?(?:current\s+)?(?:president|prime minister|ceo|head coach|manager|leader|governor|mayor|richest person)\s+(?:of|in)\b|\b(?:price|exchange rate|stock price|market cap|weather|temperature)\s+(?:of|in|for)\b|\bwhere does\s+[\w'-]+\s+play\b|\bwhat (?:team|club) does\s+[\w'-]+\s+play for\b/i;
 
 const EXPLICIT_WEB_LOOKUP =
-  /\b(?:search(?:\s+for)?|look\s+up|google|browse)\s+(?:the\s+)?(?:web|internet|online)\b|\b(?:search(?:\s+for)?|look\s+up|google)\s+.{2,}/i;
+  /\b(?:search(?:\s+for)?|look\s+up|google|browse)\s+(?:the\s+)?(?:web|internet|online)\b|\b(?:search|look\s+up|google)\b.{0,60}\b(?:on|from)\s+(?:the\s+)?(?:web|internet|online)\b/i;
+const EXPLICIT_SEARCH_REQUEST = /\b(?:search(?:\s+for)?|look\s+up|google)\s+.{2,}/i;
+
+const INTERNAL_SEARCH_REQUEST =
+  /\b(?:search|find|look\s+up|lookup)\b.{0,60}\b(?:my\s+)?(?:contacts?|address book|chat history|conversation history|messages?|group history|saved facts|memory|files?|documents?)\b|\b(?:contacts?|address book|chat history|conversation history|messages?|group history|saved facts|memory|files?|documents?)\b.{0,60}\b(?:search|find|look\s+up|lookup)\b/i;
+
+const SEND_DISPATCH_VERB = /\b(?:send|message|msg|text|dm|tell|deliver|ping|inform|notify|write|forward|relay|holla|reach|alert|greet)\b/i;
+const SEND_GROUP_TARGET = /\b(?:to|in|into|through)\s+(?:the\s+)?(?:whatsapp\s+)?(?:[\p{L}\p{N}'’-]+\s+){0,3}group(?:s|\s+chat)?\b|\b(?:send|message|post|share)\s+(?:a\s+)?group\s+(?:message|post)\b/iu;
+
+/** True only for a clear direct-message dispatch to a person or phone number. */
+export function isDirectContactSendRequest(text: string): boolean {
+  const input = (text || '').trim();
+  if (!input || /\b(?:contact card|vcard|vcf|export contacts)\b/i.test(input)) return false;
+  if (SEND_GROUP_TARGET.test(input)) return false;
+
+  const explicitlyNamesContactSend = /\bcontact[ _-]*send\b/i.test(input);
+  const hasPhoneNumber = /\+?\d[\d\s-]{7,}\d/.test(input);
+  const namedRecipientCue =
+    /\bto\s+(?:him|her|them|someone|my friend|my boss|[\p{L}][\p{L}'’-]{1,})\b/iu.test(input) ||
+    /\b(?:message|msg|text|dm|ping)\s+(?!me\b|us\b|what\b|why\b|how\b)([\p{L}][\p{L}'’-]{1,})/iu.test(input) ||
+    /\b(?:send|message|msg|text|dm|tell|ping|notify|forward)\s+(?:(?:a|the)\s+)?(?:(?:message|text|dm)\s+)?(?!me\b|us\b|what\b|why\b|how\b)([\p{L}][\p{L}'’-]{1,})\s*(?:(?:a|the)\s+)?(?:message|text|dm|saying|that|this|to|:)/iu.test(input);
+
+  return explicitlyNamesContactSend || (SEND_DISPATCH_VERB.test(input) && (hasPhoneNumber || namedRecipientCue));
+}
 
 export function requiresCurrentWebEvidence(text: string): boolean {
   const normalized = (text || '').trim();
+  const explicitWebRequest = EXPLICIT_WEB_LOOKUP.test(normalized);
+  if (!explicitWebRequest && INTERNAL_SEARCH_REQUEST.test(normalized)) return false;
+  const explicitSearchRequest = explicitWebRequest || EXPLICIT_SEARCH_REQUEST.test(normalized);
   return (
     CURRENT_MARKERS.test(normalized) ||
     CURRENT_QUANTITY.test(normalized) ||
     CURRENT_ROLE_OR_VALUE.test(normalized) ||
-    EXPLICIT_WEB_LOOKUP.test(normalized)
+    explicitSearchRequest
   );
 }
 
