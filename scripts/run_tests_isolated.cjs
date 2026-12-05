@@ -29,6 +29,7 @@ fs.writeFileSync(path.join(testRoot, '.env'), [
   `SESSIONS_DIR=${path.join(testRoot, 'sessions')}`,
   'TURSO_DATABASE_URL=',
   'TURSO_AUTH_TOKEN=',
+  'FIRECRAWL_API_KEY=',
   'RENDER_API_KEY=',
   'RENDER_SERVICE_ID=',
   'HF_TOKEN=',

@@ -34,17 +34,10 @@ function decodeSearchHtml(value: string): string {
     .replace(/&amp;/gi, '&');
 }
 
-/** Normalize a search-engine redirect into a direct, usable HTTP(S) source URL. */
-export function normalizeSearchSourceUrl(rawUrl: string, baseUrl = 'https://duckduckgo.com/'): string | undefined {
+/** Accept only absolute, direct public HTTP(S) URLs as search evidence. */
+export function normalizeSearchSourceUrl(rawUrl: string): string | undefined {
   try {
-    let parsed = new URL(decodeSearchHtml(rawUrl.trim()), baseUrl);
-    if ((parsed.hostname === 'duckduckgo.com' || parsed.hostname.endsWith('.duckduckgo.com')) && parsed.searchParams.has('uddg')) {
-      const destination = parsed.searchParams.get('uddg');
-      if (!destination) return undefined;
-      parsed = new URL(destination);
-    }
-    // Google News RSS uses opaque article tokens that are not stable publisher URLs.
-    // The RSS <source url="..."> field is used for those items instead.
+    const parsed = new URL(decodeSearchHtml(rawUrl.trim()));
     if (parsed.hostname === 'news.google.com' || parsed.hostname.endsWith('.news.google.com')) return undefined;
     if (!['https:', 'http:'].includes(parsed.protocol) || parsed.username || parsed.password) return undefined;
     const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
@@ -118,6 +111,15 @@ export async function queryFirecrawlWebSearch(
   return parseFirecrawlSearchResults(payload, limit);
 }
 
+function safeSearchError(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error || 'Unknown error');
+  return message
+    .replace(/Bearer\s+\S+/gi, 'Bearer [redacted]')
+    .replace(/https?:\/\/\S+/gi, '[url]')
+    .replace(/[\r\n\t]+/g, ' ')
+    .slice(0, 240) || 'Unknown error';
+}
+
 /**
  * Supported ESPN Soccer leagues and friendly keys
  */
@@ -166,77 +168,6 @@ function formatDateForEspn(d: Date): string {
   const month = String(d.getUTCMonth() + 1).padStart(2, '0');
   const day = String(d.getUTCDate()).padStart(2, '0');
   return `${year}${month}${day}`;
-}
-
-/**
- * Queries Google News RSS for live headlines and recent updates, resolving
- * opaque RSS article links to the publisher URL when the feed provides it.
- */
-export async function queryGoogleNewsRss(
-  query: string,
-  limit: number = 4
-): Promise<Array<{ title: string; date: string; snippet?: string; source?: string; url: string; urlKind: 'article' | 'publisher' }>> {
-  try {
-    const url = `https://news.google.com/rss/search?q=${encodeURIComponent(query)}&hl=en-US&gl=US&ceid=US:en`;
-    const res = await fetch(url, {
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko)',
-        Accept: 'application/rss+xml, application/xml, text/xml',
-      },
-      signal: AbortSignal.timeout(6000),
-    });
-
-    if (!res.ok) return [];
-
-    const xml = await res.text();
-    const items: Array<{ title: string; date: string; snippet?: string; source?: string; url: string; urlKind: 'article' | 'publisher' }> = [];
-    const itemBlocks = [...xml.matchAll(/<item(?:\s[^>]*)?>([\s\S]*?)<\/item\s*>/gi)];
-
-    const element = (block: string, name: string): { attributes: string; content: string } | undefined => {
-      const match = block.match(new RegExp(`<${name}\\b([^>]*)>([\\s\\S]*?)<\\/${name}\\s*>`, 'i'));
-      return match ? { attributes: match[1] || '', content: match[2] || '' } : undefined;
-    };
-    const cleanText = (value: string): string =>
-      decodeSearchHtml(value).replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim();
-
-    for (const itemMatch of itemBlocks) {
-      if (items.length >= Math.max(1, Math.min(limit, 10))) break;
-      const block = itemMatch[1] || '';
-      const title = element(block, 'title');
-      const link = element(block, 'link');
-      const date = element(block, 'pubDate');
-      const description = element(block, 'description');
-      const source = element(block, 'source');
-      const cleanTitle = title ? cleanText(title.content) : '';
-      const cleanSource = source ? cleanText(source.content) : '';
-      const articleUrl = link
-        ? normalizeSearchSourceUrl(cleanText(link.content), 'https://news.google.com/')
-        : undefined;
-      const publisherUrlRaw = source?.attributes.match(/\burl\s*=\s*(["'])(.*?)\1/i)?.[2];
-      const publisherUrl = publisherUrlRaw
-        ? normalizeSearchSourceUrl(decodeSearchHtml(publisherUrlRaw), 'https://news.google.com/')
-        : undefined;
-      // Prefer a direct article URL; when Google supplies an opaque news redirect,
-      // link to its publisher domain rather than exposing a broken RSS redirect.
-      const usableUrl = articleUrl || publisherUrl;
-      if (!usableUrl || cleanTitle.length <= 5) continue;
-
-      const cleanDescription = description ? cleanText(description.content) : '';
-      items.push({
-        title: cleanTitle,
-        date: date ? cleanText(date.content) : '',
-        snippet: cleanDescription.length > 20 ? cleanDescription.slice(0, 200) : undefined,
-        source: cleanSource || undefined,
-        url: usableUrl,
-        urlKind: articleUrl ? 'article' : 'publisher',
-      });
-    }
-
-    return items;
-  } catch (err: any) {
-    console.warn(`[WebSearch] Google News RSS query failed: ${err.message}`);
-    return [];
-  }
 }
 
 /**
@@ -359,19 +290,6 @@ export async function fetchLiveFootballScores(
     };
   }
 
-  // Fallback: Query Google News RSS for live scores and match reports
-  const rssQuery = queryLower ? `${queryLower} football score match` : 'football live scores match results';
-  const rssItems = await queryGoogleNewsRss(rssQuery, 4);
-
-  if (rssItems.length > 0) {
-    const rssText = rssItems.map((item, idx) => `${idx + 1}. *${item.title}*\n   📅 ${item.date}`).join('\n\n');
-    return {
-      text: `⚽ *Football News & Match Scores (Google News RSS):*\n\n${rssText}`,
-      matches: [],
-      sources: rssItems.map((item) => item.url).filter((url): url is string => Boolean(url)),
-    };
-  }
-
   return {
     text: sources.size > 0
       ? `No active match results were listed by the live scoreboards for "${teamQuery || 'today'}".`
@@ -384,7 +302,7 @@ export async function fetchLiveFootballScores(
 export class WebSearchPlugin implements IPlugin {
   name = 'WebSearch';
   version = '2.0.0';
-  description = 'Performs live web searches, real-time football score lookups (ESPN & RSS), crypto prices, and breaking news';
+  description = 'Performs live web searches through Firecrawl and real-time football score lookups through ESPN';
 
   tools: BotTool[] = [
     {
@@ -454,16 +372,18 @@ export class WebSearchPlugin implements IPlugin {
           if (!rawQuery) {
             return { success: false, message: 'A search query is required.' };
           }
-          console.log(`[WebSearch] Performing web lookup: "${rawQuery}"`);
 
           const requiresLiveLookup = Boolean(args.force_live) || requiresCurrentWebEvidence(rawQuery);
+          if (requiresLiveLookup) {
+            console.log('[WebSearch] Starting Firecrawl live lookup.');
+          }
 
           // 0. Autonomous Local RAG Interceptor: If this is an internal query matching local user facts, contacts, or group rules, return local data immediately
           if (!requiresLiveLookup) {
             try {
               const ragCheck = await ragEngine.retrieveContext(rawQuery, ctx.chatJid, ctx.senderJid, 3);
               if (ragCheck.hasMatches && ragCheck.documents.some((d) => d.relevanceScore >= 0.5)) {
-                console.log(`[WebSearch] 🎯 Local RAG match found for "${rawQuery}". Suppressing external web search.`);
+                console.log('[WebSearch] Local RAG match found; skipped external search.');
                 return {
                   success: true,
                   message: `[Internal Verified Database Match - No Web Search Needed]:\n${ragCheck.formattedContext}\n\n[State the answer clearly and directly from this internal verified data without searching the web.]`,
@@ -484,6 +404,7 @@ export class WebSearchPlugin implements IPlugin {
 
           const firecrawlApiKey = config.webSearch.firecrawlApiKey.trim();
           if (!firecrawlApiKey) {
+            console.warn('[WebSearch] Firecrawl lookup skipped: FIRECRAWL_API_KEY is not configured.');
             return {
               success: false,
               message: 'Live web search is not configured. Add FIRECRAWL_API_KEY to the deployment environment to enable it.',
@@ -491,8 +412,17 @@ export class WebSearchPlugin implements IPlugin {
             };
           }
 
-          const searchResults = await queryFirecrawlWebSearch(rawQuery, firecrawlApiKey, 5);
+          let searchResults: FirecrawlSearchResult[];
+          try {
+            searchResults = await queryFirecrawlWebSearch(rawQuery, firecrawlApiKey, 5);
+          } catch (error) {
+            const detail = safeSearchError(error);
+            console.error(`[WebSearch] Firecrawl lookup failed: ${detail}`);
+            return { success: false, message: `Web search error: ${detail}`, data: [] };
+          }
+
           if (searchResults.length > 0) {
+            console.log(`[WebSearch] Firecrawl returned ${searchResults.length} usable source(s).`);
             const formatted = searchResults.map((result, index) =>
               `${index + 1}. ${result.title}: ${result.snippet} (Source: ${result.url})`
             ).join('\n\n');
@@ -504,16 +434,17 @@ export class WebSearchPlugin implements IPlugin {
             };
           }
 
-          // Safe, anti-hallucination termination
+          console.warn('[WebSearch] Firecrawl returned no usable public sources.');
           return {
             success: false,
-            message: `Firecrawl returned no usable public source links for "${rawQuery}". Tell the user that live information could not be verified and do not guess.`,
+            message: `Firecrawl returned no usable public source links for "${rawQuery}". Tell the user live information could not be verified and do not guess.`,
             data: [],
           };
         } catch (err: any) {
+          console.error(`[WebSearch] Tool failed: ${safeSearchError(err)}`);
           return {
             success: false,
-            message: `Web search error: ${err.message}`,
+            message: `Web search error: ${safeSearchError(err)}`,
           };
         }
       },

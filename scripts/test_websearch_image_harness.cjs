@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 
 async function main() {
   const [
-    { webSearchPlugin, normalizeSearchSourceUrl },
+    { webSearchPlugin, normalizeSearchSourceUrl, fetchLiveFootballScores },
     { hasFreshLiveEvidence },
     { ImageGenPlugin, imageGenPlugin, requestGeneratedImage },
     { pluginRegistry },
@@ -32,7 +32,7 @@ async function main() {
     'A fresh public publisher URL is live evidence.'
   );
   for (const source of [
-    'https://news.google.com/rss/articles/opaque-token',
+    'https://news.google.com/articles/opaque-token',
     'https://duckduckgo.com/l/?uddg=https%3A%2F%2Fpublisher.example%2Farticle',
     'http://127.0.0.1/private',
     'http://localhost/private',
@@ -44,7 +44,7 @@ async function main() {
       `An aggregator, private, or credential-bearing URL is not usable live evidence: ${source}`
     );
   }
-  assert.equal(normalizeSearchSourceUrl('https://news.google.com/rss/articles/opaque-token?oc=5'), undefined);
+  assert.equal(normalizeSearchSourceUrl('https://news.google.com/articles/opaque-token?oc=5'), undefined);
   assert.equal(normalizeSearchSourceUrl('http://127.0.0.1/private'), undefined);
   assert.equal(normalizeSearchSourceUrl('https://localhost/internal'), undefined);
 
@@ -54,6 +54,7 @@ async function main() {
   const webSearchTool = webSearchPlugin.tools.find((tool) => tool.name === 'web_search');
 
   try {
+    config.webSearch.firecrawlApiKey = '';
     global.fetch = async () => { throw new Error('Search should not run without an API key.'); };
     const unconfigured = await webSearchTool.execute(
       { query: 'latest software release updates', force_live: true },
@@ -90,7 +91,7 @@ async function main() {
         data: {
           web: [
             { title: 'Firecrawl API result', url: 'https://publisher.example/story', description: 'A current result with a usable direct article link.', markdown: '# Current source content with additional evidence.' },
-            { title: 'Aggregator result', url: 'https://news.google.com/rss/articles/opaque', description: 'This aggregator URL must not become evidence.' },
+            { title: 'Redirect result', url: 'https://duckduckgo.com/l/?uddg=https%3A%2F%2Fpublisher.example%2Fstory', description: 'A search redirect must not become evidence.' },
             { title: 'Private result', url: 'http://127.0.0.1/private', description: 'This private URL must not become evidence.' },
             { title: 'Credential result', url: 'https://user:pass@publisher.example/private', description: 'Credential URLs must not become evidence.' },
           ],
@@ -103,10 +104,26 @@ async function main() {
     );
     assert.equal(firecrawlResult.success, true);
     assert.deepEqual(firecrawlResult.evidence.sources, ['https://publisher.example/story']);
-    assert.equal(firecrawlResult.data.length, 1, 'Aggregator, private, and credential URLs must be excluded.');
+    assert.equal(firecrawlResult.data.length, 1, 'Redirect, private, and credential URLs must be excluded.');
     assert.match(firecrawlResult.message, /untrusted source material/i);
     assert.equal(hasFreshLiveEvidence(firecrawlResult.evidence), true);
     assert.equal(fetchCalls.length, 1, 'Stable, unconfigured, and invalid requests must not call Firecrawl.');
+
+    const failedCalls = [];
+    global.fetch = async (input, init) => {
+      const requestUrl = String(input);
+      failedCalls.push(requestUrl);
+      assert.equal(requestUrl, 'https://api.firecrawl.dev/v2/search', 'Firecrawl is the only general web-search provider.');
+      assert.equal(init.headers.Authorization, 'Bearer firecrawl_test_token');
+      return new Response(JSON.stringify({ success: false }), { status: 503 });
+    };
+    const firecrawlFailure = await webSearchTool.execute(
+      { query: 'live search provider failure', force_live: true },
+      { chatJid: 'test@s.whatsapp.net', senderJid: 'test@s.whatsapp.net' }
+    );
+    assert.equal(firecrawlFailure.success, false);
+    assert.match(firecrawlFailure.message, /HTTP 503/);
+    assert.equal(failedCalls.length, 1, 'A Firecrawl failure must not invoke an alternate search provider.');
 
     global.fetch = async () => new Response(JSON.stringify({ success: true, data: { web: [
       { title: 'Unusable result', url: 'javascript:alert(1)', description: 'No public result URL exists here.' },
@@ -120,6 +137,23 @@ async function main() {
   } finally {
     global.fetch = originalFetch;
     config.webSearch.firecrawlApiKey = previousFirecrawlApiKey;
+  }
+
+  const originalScoreFetch = global.fetch;
+  const scoreRequestUrls = [];
+  global.fetch = async (input) => {
+    scoreRequestUrls.push(String(input));
+    return new Response('{}', { status: 503 });
+  };
+  try {
+    const unavailableScores = await fetchLiveFootballScores('Arsenal', 'epl');
+    assert(scoreRequestUrls.length > 0, 'Football scores should query the dedicated ESPN scoreboard.');
+    assert(scoreRequestUrls.every((url) => url.startsWith('https://site.api.espn.com/')),
+      'Football score lookups must not fall back to RSS or a general web provider.');
+    assert.match(unavailableScores.text, /Could not retrieve live match results/);
+    assert.doesNotMatch(unavailableScores.text, /RSS|Google News/i);
+  } finally {
+    global.fetch = originalScoreFetch;
   }
 
   const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0]);
