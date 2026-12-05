@@ -27,10 +27,16 @@ async function testGoogleDriveAdapter() {
       assert.equal(init.headers.Authorization, 'Bearer test-access-token');
       if (url.pathname.endsWith('/files')) {
         const query = url.searchParams.get('q');
-        assert.match(query, /(?:department-folder-123|course_folder_123)/);
+        assert.match(query, /(?:department-folder-123|course_folder_123|week_folder_456)/);
+        if (query.includes('week_folder_456')) {
+          return Response.json({ files: [
+            { id: 'nested_week_pdf', name: 'Week 1.pdf', mimeType: GOOGLE_PDF_MIME, md5Checksum: 'week' },
+          ] });
+        }
         if (query.includes('course_folder_123')) {
           return Response.json({ files: [
             { id: 'nested_course_pdf', name: 'CSC 303 Networks.pdf', mimeType: GOOGLE_PDF_MIME, size: String(pdf.length), md5Checksum: 'nested' },
+            { id: 'week_folder_456', name: 'Week 1', mimeType: 'application/vnd.google-apps.folder' },
           ] });
         }
         return Response.json({ files: [
@@ -50,7 +56,10 @@ async function testGoogleDriveAdapter() {
   });
 
   const files = await adapter.listCoursePdfs();
-  assert.deepEqual(files.map((file) => file.id), ['course_pdf_123', 'course_doc_123', 'nested_course_pdf']);
+  assert.deepEqual(files.map((file) => file.id), ['course_pdf_123', 'course_doc_123', 'nested_course_pdf', 'nested_week_pdf']);
+  assert.equal(files.find((file) => file.id === 'course_pdf_123').coursePath, '', 'Root files should have an empty relative course path.');
+  assert.equal(files.find((file) => file.id === 'nested_course_pdf').coursePath, 'Networking Course');
+  assert.equal(files.find((file) => file.id === 'nested_week_pdf').coursePath, 'Networking Course / Week 1');
   assert.equal((await adapter.downloadPdf(files[0])).toString(), pdf.toString());
   assert.equal((await adapter.downloadPdf(files[1])).toString(), pdf.toString());
   assert.equal(requests.filter(({ url }) => url.href === 'https://oauth2.googleapis.com/token').length, 1,
@@ -102,7 +111,7 @@ async function testAppsScriptDriveAdapter() {
       assert.equal(body.folderId, 'department-folder-123');
       requests.push(body);
       if (body.action === 'list') return Response.json({ ok: true, complete: true, files: [
-        { id: 'apps_script_pdf_123', name: 'CSC 401 Networks.pdf', mimeType: GOOGLE_PDF_MIME, size: pdf.length, modifiedTime: '2026-12-04T12:00:00.000Z' },
+        { id: 'apps_script_pdf_123', name: 'Networks.pdf', coursePath: 'CSC 401', mimeType: GOOGLE_PDF_MIME, size: pdf.length, modifiedTime: '2026-12-04T12:00:00.000Z' },
         { id: 'apps_script_doc_123', name: 'CSC 402 Lab Notes', mimeType: GOOGLE_DOC_MIME, size: 0, modifiedTime: '2026-12-04T12:00:00.000Z' },
       ] });
       assert.equal(body.action, 'download');
@@ -113,6 +122,7 @@ async function testAppsScriptDriveAdapter() {
   assert.equal(adapter.isConfigured(), true);
   const files = await adapter.listCoursePdfs();
   assert.deepEqual(files.map((file) => file.id), ['apps_script_pdf_123', 'apps_script_doc_123']);
+  assert.equal(files[0].coursePath, 'CSC 401', 'The Apps Script adapter should preserve the nested course folder path.');
   assert.equal(adapter.isLastListingComplete(), true);
   assert.equal((await adapter.downloadPdf(files[0])).toString(), pdf.toString());
   assert.deepEqual(requests.map((request) => request.action), ['list', 'download']);
@@ -125,6 +135,62 @@ async function testAppsScriptDriveAdapter() {
   });
   assert.equal(invalidEndpoint.isConfigured(), false);
   await assert.rejects(invalidEndpoint.listCoursePdfs(), /HTTPS deployed web-app/i);
+
+  let networkAttempts = 0;
+  const retryingAdapter = new AppsScriptDriveAdapter({
+    endpoint: 'https://script.google.com/macros/s/deployment_123/exec',
+    token: 'bridge-test-secret',
+    folderId: 'department-folder-123',
+    fetchImpl: async () => {
+      networkAttempts++;
+      if (networkAttempts === 1) throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNRESET' } });
+      return Response.json({ ok: true, complete: true, files: [] });
+    },
+  });
+  assert.deepEqual(await retryingAdapter.listCoursePdfs(), []);
+  assert.equal(networkAttempts, 2, 'A transient Apps Script network failure should retry once.');
+
+  const rejectedAdapter = new AppsScriptDriveAdapter({
+    endpoint: 'https://script.google.com/macros/s/deployment_123/exec',
+    token: 'bridge-test-secret',
+    folderId: 'department-folder-123',
+    fetchImpl: async () => Response.json({ ok: false, error: 'pdf_size_limit' }),
+  });
+  await assert.rejects(rejectedAdapter.listCoursePdfs(), /pdf_size_limit/,
+    'Safe Apps Script rejection codes should be visible in per-file sync diagnostics.');
+}
+
+async function testOcrProcessSpawnRetry() {
+  const { EventEmitter } = require('node:events');
+  const { PassThrough } = require('node:stream');
+  const { runBoundedCommand } = await import('../dist/plugins/document-reader/document-plugin.js');
+  let attempts = 0;
+  const retryableSpawn = () => {
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.kill = () => undefined;
+    attempts++;
+    process.nextTick(() => {
+      if (attempts === 1) child.emit('error', Object.assign(new Error('temporary process limit'), { code: 'EAGAIN' }));
+      else child.emit('close', 0);
+    });
+    return child;
+  };
+  const output = await runBoundedCommand('tesseract', [], 1000, 1024, retryableSpawn);
+  assert.equal(attempts, 2, 'A transient OCR process-spawn error should be retried once.');
+  assert.equal(output.length, 0);
+
+  let permanentAttempts = 0;
+  const permanentSpawnFailure = () => {
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.kill = () => undefined;
+    permanentAttempts++;
+    process.nextTick(() => child.emit('error', Object.assign(new Error('permission denied'), { code: 'EPERM' })));
+    return child;
+  };
+  await assert.rejects(runBoundedCommand('tesseract', [], 1000, 1024, permanentSpawnFailure), /EPERM/);
+  assert.equal(permanentAttempts, 1, 'Permanent OCR spawn failures should not be retried.');
 }
 
 async function main() {
@@ -142,13 +208,18 @@ async function main() {
   await initDatabase();
   await testGoogleDriveAdapter();
   await testAppsScriptDriveAdapter();
+  await testOcrProcessSpawnRetry();
   const { documentReaderPlugin } = await import('../dist/plugins/document-reader/document-plugin.js');
   await pluginRegistry.registerPlugin(documentReaderPlugin);
 
   const suffix = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const fileA = { id: `course_a_${suffix}`, name: `CSC 301 Algorithms ${suffix}.pdf`, mimeType: GOOGLE_PDF_MIME, modifiedTime: '2026-12-01T10:00:00Z', md5Checksum: 'a1' };
   const fileB = { id: `course_b_${suffix}`, name: `CSC 302 Databases ${suffix}.pdf`, mimeType: GOOGLE_PDF_MIME, modifiedTime: '2026-12-01T10:00:00Z', md5Checksum: 'b1' };
-  let driveFiles = [fileA, fileB];
+  const fileC = { id: `course_c_${suffix}`, name: `Lecture 01 ${suffix}.pdf`, coursePath: 'IFT 201', mimeType: GOOGLE_PDF_MIME, modifiedTime: '2026-12-01T10:00:00Z', md5Checksum: 'c1' };
+  const fileD = { id: `course_d_${suffix}`, name: `Lecture 01 ${suffix}.pdf`, coursePath: 'IFT 206', mimeType: GOOGLE_PDF_MIME, modifiedTime: '2026-12-01T10:00:00Z', md5Checksum: 'd1' };
+  fileA.coursePath = 'CSC 301';
+  fileB.coursePath = 'CSC 302';
+  let driveFiles = [fileA, fileB, fileC, fileD];
   let downloadCalls = 0;
   let extractionMode = 'normal';
   let failDownloadId = null;
@@ -158,23 +229,30 @@ async function main() {
     downloadPdf: async (file) => {
       downloadCalls++;
       if (file.id === failDownloadId) throw new Error('simulated Drive download failure');
-      return Buffer.from(file.id === fileA.id ? 'algorithms-v1' : file.id === fileB.id ? 'databases-v1' : 'unexpected');
+      return Buffer.from(file.id === fileA.id ? 'algorithms-v1'
+        : file.id === fileB.id ? 'databases-v1'
+        : file.id === fileC.id ? 'ift201-v1'
+        : file.id === fileD.id ? 'ift206-v1'
+        : 'unexpected');
     },
   };
   const extract = async (buffer) => {
     if (extractionMode === 'throw') throw new Error('simulated PDF extraction failure');
     if (buffer.toString() === 'algorithms-v1') return '[Page 1]\nBinary search repeatedly halves a sorted search interval. Its time complexity is O(log n).\n\n[Page 2]\nEach comparison discards half of the remaining search space.';
     if (buffer.toString() === 'algorithms-v2') return '[Page 1]\nThe revised lecture defines binary search as a divide and conquer algorithm for sorted arrays.';
+    if (buffer.toString() === 'ift201-v1') return '[Page 1]\nThe IFT 201 lecture describes how startups validate a business idea by testing a small product with early customers.';
+    if (buffer.toString() === 'ift206-v1') return '[Page 1]\nThe IFT 206 lecture introduces web design, page layout, and browser-based interfaces.';
     return '[Page 5]\nDatabase normalization organizes relational data to reduce duplication and update anomalies. First normal form requires atomic values.';
   };
   const service = new CourseMaterialService(fakeDrive, extract, () => 0);
   const initial = await service.syncFromDrive();
-  assert.equal(initial.listed, 2);
-  assert.equal(initial.downloaded, 2);
-  assert.equal(initial.indexed, 2);
+  assert.equal(initial.listed, 4);
+  assert.equal(initial.downloaded, 4);
+  assert.equal(initial.indexed, 4);
   assert.equal(initial.downloadFailures, 0);
   const initialStatuses = await service.getSyncFileStatuses();
-  assert.equal(initialStatuses.length, 2);
+  assert.equal(initialStatuses.length, 4);
+  assert.equal(initialStatuses.find((status) => status.fileId === fileC.id).coursePath, 'IFT 201');
   assert(initialStatuses.every((status) => status.downloadStatus === 'downloaded' && status.indexStatus === 'indexed'),
     'Successfully downloaded and indexed PDFs should be visible in persistent sync status.');
   const binaryResults = await service.search('Explain binary search and why the search interval halves', 4);
@@ -182,10 +260,21 @@ async function main() {
   assert.equal(binaryResults[0].fileId, fileA.id);
   assert.equal(binaryResults[0].pageStart, 1);
   assert.match(binaryResults[0].text, /halves a sorted search interval/);
-  assert((await service.getRelevantContext('What is binary search?')).includes(`${fileA.name} (p. 1)`));
+  assert((await service.getRelevantContext('What is binary search?')).includes(`${fileA.coursePath} / ${fileA.name} (p. 1)`));
   assert.equal((await service.search('how to bake a chocolate cake', 4)).length, 0,
     'Unrelated queries must not return a weak semantic/hash collision as evidence.');
+  const courseResults = await service.search('IFT 201 startups', 4);
+  assert(courseResults.length > 0);
+  assert(courseResults.every((result) => result.fileId === fileC.id && result.coursePath === 'IFT 201'),
+    'A course-code query must use the matching Drive course folder and exclude neighboring course PDFs.');
+  assert.equal((await service.search('IFT 201 web design', 4)).length, 0,
+    'A topic match from another course must not leak into a code-specific search.');
+  assert.equal((await service.search('IFT 201', 4))[0].fileId, fileC.id,
+    'A course-code-only query should still surface indexed material from that course folder.');
   assert.equal((await service.resolveDocument(fileA.name)).kind, 'found');
+  assert.equal((await service.resolveDocument(`IFT 201 / ${fileC.name}`)).kind, 'found',
+    'A PDF can be resolved by its folder path plus filename even when the filename has no course code.');
+  assert.equal((await service.resolveDocument('IFT 201')).kind, 'found');
   assert.equal((await service.resolveDocument('CSC')).kind, 'ambiguous');
   const summarySource = await service.getSummarySource(fileA.name);
   assert.equal(summarySource.kind, 'found');
@@ -201,8 +290,15 @@ async function main() {
   await service.clearPendingStudyDrill(`drill-test-${suffix}`);
 
   const unchanged = await service.syncFromDrive();
-  assert.equal(unchanged.skipped, 2);
-  assert.equal(downloadCalls, 2, 'Unchanged Drive PDFs should not be downloaded again.');
+  assert.equal(unchanged.skipped, 4);
+  assert.equal(downloadCalls, 4, 'Unchanged Drive PDFs should not be downloaded again.');
+  fileC.coursePath = 'IFT 201 / Week 1';
+  const movedFolder = await service.syncFromDrive();
+  assert.equal(movedFolder.skipped, 4, 'Moving a Drive PDF between folders should not force a byte-for-byte re-download.');
+  assert.equal((await service.listDocuments()).find((file) => file.fileId === fileC.id).coursePath, 'IFT 201 / Week 1',
+    'A folder move should refresh the persisted course path even when the PDF checksum is unchanged.');
+  assert.equal((await service.getSyncFileStatuses()).find((file) => file.fileId === fileC.id).coursePath, 'IFT 201 / Week 1');
+  assert.equal(downloadCalls, 4, 'Folder-only metadata changes should reuse already indexed content.');
 
   const previousFile = fileA;
   fileA.md5Checksum = 'a2';
@@ -226,12 +322,12 @@ async function main() {
   assert.ok((await service.search('revised lecture divide and conquer sorted arrays')).length > 0);
 
   const docsBeforeRemoval = await service.listDocuments();
-  assert.equal(docsBeforeRemoval.length, 2);
-  driveFiles = [fileB];
+  assert.equal(docsBeforeRemoval.length, 4);
+  driveFiles = [fileB, fileC, fileD];
   const removal = await service.syncFromDrive();
   assert.equal(removal.removed, 1);
-  assert.equal((await service.listDocuments()).length, 1);
-  driveFiles = [previousFile, fileB];
+  assert.equal((await service.listDocuments()).length, 3);
+  driveFiles = [previousFile, fileB, fileC, fileD];
   await service.syncFromDrive();
 
   fileB.md5Checksum = 'b2';
@@ -302,17 +398,25 @@ async function main() {
   const style = await styleAdapter.getStyleContext(`academic-test-${suffix}`, 'Help with my course assignment');
   assert(style.fewShotExemplars.some((item) => /lecture topic/.test(item.context)));
 
-  // Study reminders are playful and at-most-once per sentence/chat in a 30-day window.
+  // Study nudges rotate but are limited to one per chat in a 24-hour window.
   const reminderChat = `study-reminder-${suffix}@s.whatsapp.net`;
-  const reminderSet = new Set();
-  for (let i = 0; i < 6; i++) {
-    const response = await appendStudyReminder(`Answer ${i}`, reminderChat, Date.now() + i);
-    const reminder = response.split('📚 Study nudge: ')[1];
-    assert(reminder, 'Every study response receives exactly one reminder.');
-    reminderSet.add(reminder);
-  }
-  assert.equal(reminderSet.size, 6, 'The reminder rotation must avoid immediate repetition.');
-  assert.equal((await appendStudyReminder('Already nudged 📚 Study nudge: go revise', reminderChat)).match(/Study nudge:/g).length, 1);
+  await db.prepare('DELETE FROM study_reminder_history WHERE chat_jid = ?').run(reminderChat);
+  const reminderNow = Date.now();
+  const firstNudge = await appendStudyReminder('First course answer', reminderChat, reminderNow);
+  assert.match(firstNudge, /📚 Study nudge:/, 'The first qualifying study reply can include a nudge.');
+  const repeatedNudge = await appendStudyReminder('Another course answer', reminderChat, reminderNow + 60 * 60 * 1000);
+  assert.doesNotMatch(repeatedNudge, /Study nudge:/, 'Replies inside the cooldown must not append another study nudge.');
+  const nextDayNudge = await appendStudyReminder('Next day course answer', reminderChat, reminderNow + 25 * 60 * 60 * 1000);
+  assert.match(nextDayNudge, /📚 Study nudge:/, 'A later study reply can receive a nudge after the daily cooldown.');
+  assert.equal((await appendStudyReminder('Already nudged 📚 Study nudge: go revise', reminderChat, reminderNow + 26 * 60 * 60 * 1000)).match(/Study nudge:/g).length, 1);
+
+  const concurrentChat = `study-reminder-concurrent-${suffix}@s.whatsapp.net`;
+  const concurrentReplies = await Promise.all([
+    appendStudyReminder('Concurrent answer one', concurrentChat, reminderNow),
+    appendStudyReminder('Concurrent answer two', concurrentChat, reminderNow),
+  ]);
+  assert.equal(concurrentReplies.filter((reply) => /Study nudge:/.test(reply)).length, 1,
+    'Concurrent replies must reserve at most one nudge for the chat cooldown.');
   assert.equal(isStudyBuddyRequest('What does my CSC 301 course PDF say?'), true);
   assert.equal(isStudyBuddyRequest('Explain binary search'), true);
   assert.equal(isStudyBuddyRequest('What does CSC301 cover?'), true);
@@ -346,6 +450,7 @@ async function main() {
   assert.equal(failedRecognition.needsTypedQuestion, true, 'Recognition failures ask for a repeat rather than guessing.');
 
   await db.prepare('DELETE FROM study_reminder_history WHERE chat_jid = ?').run(reminderChat);
+  await db.prepare('DELETE FROM study_reminder_history WHERE chat_jid = ?').run(concurrentChat);
   await db.prepare('DELETE FROM dialogue_exemplars WHERE chat_jid = ?').run(`academic-test-${suffix}`);
   await db.prepare('DELETE FROM course_document_chunks WHERE drive_file_id LIKE ?').run(`course_%_${suffix}`);
   await db.prepare('DELETE FROM course_documents WHERE drive_file_id LIKE ?').run(`course_%_${suffix}`);

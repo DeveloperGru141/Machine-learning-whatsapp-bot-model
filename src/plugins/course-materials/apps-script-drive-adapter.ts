@@ -3,6 +3,30 @@ import { CourseDriveSource, DriveCourseFile, GOOGLE_DOC_MIME, GOOGLE_PDF_MIME } 
 const MAX_BRIDGE_PDF_BYTES = 10 * 1024 * 1024;
 const MAX_BRIDGE_FILES = 500;
 
+function cleanCoursePath(value: unknown): string {
+  if (typeof value !== 'string') return '';
+  return value
+    .split('/')
+    .map((segment) => segment.replace(/[\\\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 180))
+    .filter(Boolean)
+    .join(' / ')
+    .slice(0, 1200);
+}
+
+function bridgeErrorCode(value: unknown): string {
+  const code = typeof value === 'string' ? value : '';
+  return /^[a-z][a-z0-9_-]{0,39}$/i.test(code) ? code : 'invalid_response';
+}
+
+function isRetryableNetworkFailure(error: unknown): boolean {
+  const causeCode = (error as { cause?: { code?: unknown } } | null)?.cause?.code;
+  const code = typeof causeCode === 'string' ? causeCode : '';
+  return error instanceof TypeError && (
+    /fetch failed|network error/i.test(error.message)
+    || ['ECONNRESET', 'ETIMEDOUT', 'EAI_AGAIN', 'ENETUNREACH', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_SOCKET'].includes(code)
+  );
+}
+
 interface AppsScriptDriveAdapterOptions {
   endpoint: string;
   token: string;
@@ -56,20 +80,32 @@ export class AppsScriptDriveAdapter implements CourseDriveSource {
   }
 
   private async request(payload: Record<string, unknown>): Promise<AppsScriptResponse> {
-    const response = await this.fetchImpl(this.getEndpoint(), {
-      method: 'POST',
-      redirect: 'follow',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...payload, token: this.options.token, folderId: this.options.folderId }),
-      signal: AbortSignal.timeout(60_000),
-    });
+    let response: Response | undefined;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        response = await this.fetchImpl(this.getEndpoint(), {
+          method: 'POST',
+          redirect: 'follow',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ...payload, token: this.options.token, folderId: this.options.folderId }),
+          signal: AbortSignal.timeout(60_000),
+        });
+        break;
+      } catch (error) {
+        if (attempt > 0 || !isRetryableNetworkFailure(error)) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 300));
+      }
+    }
+    if (!response) throw new Error('Google Apps Script Drive bridge returned no response.');
     if (!response.ok) throw new Error(`Google Apps Script Drive bridge returned HTTP ${response.status}.`);
     const finalUrl = response.url ? new URL(response.url) : this.getEndpoint();
     if (finalUrl.protocol !== 'https:' || !['script.google.com', 'script.googleusercontent.com'].includes(finalUrl.hostname)) {
       throw new Error('Google Apps Script returned an unexpected response host.');
     }
     const result = await response.json() as AppsScriptResponse;
-    if (!result || result.ok !== true) throw new Error('Google Apps Script rejected the Drive request or returned an invalid response.');
+    if (!result || result.ok !== true) {
+      throw new Error(`Google Apps Script rejected the Drive request (${bridgeErrorCode(result?.error)}).`);
+    }
     return result;
   }
 
@@ -84,6 +120,7 @@ export class AppsScriptDriveAdapter implements CourseDriveSource {
         id: item.id,
         name: String(item.name || 'course-material.pdf').slice(0, 500),
         mimeType: item.mimeType,
+        coursePath: cleanCoursePath(item.coursePath),
         size: Number.isFinite(Number(item.size)) ? Number(item.size) : undefined,
         modifiedTime: typeof item.modifiedTime === 'string' ? item.modifiedTime : undefined,
         md5Checksum: typeof item.md5Checksum === 'string' ? item.md5Checksum : undefined,

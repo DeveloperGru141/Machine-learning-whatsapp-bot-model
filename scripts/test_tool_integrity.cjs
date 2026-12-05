@@ -31,10 +31,10 @@ async function main() {
   const suffix = `${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
   const safeSuffix = Math.random().toString(36).slice(2, 11);
 
-  // Search result fields must remain paired, redirects must unwrap to the publisher,
-  // and non-HTTP / search-engine pages must never be emitted as sources.
-  const redirect = normalizeSearchSourceUrl('/l/?uddg=https%3A%2F%2Fpublisher.example%2Fstory%3Fa%3D1%26b%3D2');
-  assert.equal(redirect, 'https://publisher.example/story?a=1&b=2');
+  // Search results must contain direct publisher URLs; search-engine redirects
+  // and non-HTTP links are not accepted as evidence.
+  const redirect = normalizeSearchSourceUrl('https://duckduckgo.com/l/?uddg=https%3A%2F%2Fpublisher.example%2Fstory%3Fa%3D1%26b%3D2');
+  assert.equal(redirect, undefined);
   assert.equal(normalizeSearchSourceUrl('javascript:alert(1)'), undefined);
   assert.equal(normalizeSearchSourceUrl('https://duckduckgo.com/l/?uddg='), undefined);
   assert.equal(normalizeSearchSourceUrl('https://user:pass@publisher.example/story'), undefined);

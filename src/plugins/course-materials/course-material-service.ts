@@ -19,6 +19,7 @@ export interface CoursePageText {
 export interface CourseSearchResult {
   fileId: string;
   name: string;
+  coursePath: string;
   pageStart: number;
   pageEnd: number;
   text: string;
@@ -39,6 +40,7 @@ export interface CourseSyncResult {
 export interface CourseSyncFileStatus {
   fileId: string;
   name: string;
+  coursePath: string;
   downloadStatus: 'downloaded' | 'failed';
   indexStatus: 'indexed' | 'failed' | 'pending' | 'stale';
   downloadedBytes: number | null;
@@ -50,6 +52,7 @@ export interface CourseSyncFileStatus {
 export interface CourseStudySource {
   fileId: string;
   name: string;
+  coursePath: string;
   pageStart: number;
   pageEnd: number;
   text: string;
@@ -119,11 +122,26 @@ function uniqueSearchTerms(query: string): string[] {
     .filter((word) => !STOP_WORDS.has(word))));
 }
 
+function normalizeCourseLabel(value: string): string {
+  return value.normalize('NFKC').toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+}
+
+function extractCourseCodes(value: string): string[] {
+  return Array.from(new Set((value.match(/\b[A-Z]{2,6}[\s_-]?\d{2,4}\b/gi) || [])
+    .map((code) => code.replace(/[^A-Z0-9]/gi, '').toLocaleLowerCase())));
+}
+
+function hasCourseCode(label: string, code: string): boolean {
+  return extractCourseCodes(label).includes(code);
+}
+
 function scoreCourseChunk(queryTerms: string[], queryVector: Float32Array, row: any): number {
   const text = String(row.text || '').toLocaleLowerCase();
   if (queryTerms.length === 0) return 0;
   const matched = queryTerms.filter((term) => text.includes(term));
   const overlap = matched.length / queryTerms.length;
+  const metadata = `${String(row.coursePath || '')} ${String(row.name || '')}`.toLocaleLowerCase();
+  const metadataOverlap = queryTerms.filter((term) => metadata.includes(term)).length / queryTerms.length;
   let semantic = 0;
   try {
     const stored = Buffer.from(String(row.embedding || ''), 'base64');
@@ -132,8 +150,8 @@ function scoreCourseChunk(queryTerms: string[], queryVector: Float32Array, row: 
   } catch {}
   // The local hashed embedding helps with word variants, while lexical overlap
   // prevents unrelated collisions from becoming course evidence.
-  if (matched.length === 0 && semantic < 0.48) return 0;
-  return overlap * 0.82 + semantic * 0.18;
+  if (matched.length === 0 && metadataOverlap === 0 && semantic < 0.48) return 0;
+  return overlap * 0.72 + metadataOverlap * 0.1 + semantic * 0.18;
 }
 
 export class CourseMaterialService {
@@ -170,6 +188,7 @@ export class CourseMaterialService {
       status: {
         downloadStatus: 'downloaded' | 'failed';
         indexStatus: 'indexed' | 'failed' | 'pending' | 'stale';
+        coursePath?: string;
         downloadedBytes?: number | null;
         errorStage?: 'download' | 'index' | null;
         errorMessage?: string | null;
@@ -182,10 +201,11 @@ export class CourseMaterialService {
         : null;
       await db.prepare(`
         INSERT INTO course_sync_file_status
-          (drive_file_id, name, modified_time, download_status, index_status, downloaded_bytes, error_stage, error_message, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          (drive_file_id, name, course_path, modified_time, download_status, index_status, downloaded_bytes, error_stage, error_message, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(drive_file_id) DO UPDATE SET
           name = excluded.name,
+          course_path = excluded.course_path,
           modified_time = excluded.modified_time,
           download_status = excluded.download_status,
           index_status = excluded.index_status,
@@ -196,6 +216,7 @@ export class CourseMaterialService {
       `).run(
         file.id,
         file.name,
+        file.coursePath || '',
         file.modifiedTime || null,
         status.downloadStatus,
         status.indexStatus,
@@ -225,8 +246,13 @@ export class CourseMaterialService {
         const existing = await db.prepare('SELECT checksum FROM course_documents WHERE drive_file_id = ?').get(file.id) as { checksum: string | null } | undefined;
         hadIndexedVersion = Boolean(existing);
         if (existing && existing.checksum === checksum) {
+          await db.prepare(`
+            UPDATE course_documents
+            SET name = ?, course_path = ?, mime_type = ?, modified_time = ?, web_view_link = ?
+            WHERE drive_file_id = ?
+          `).run(file.name, file.coursePath || '', file.mimeType, file.modifiedTime || null, file.webViewLink || null, file.id);
           result.skipped++;
-          await safelySetSyncStatus(file, { downloadStatus: 'downloaded', indexStatus: 'indexed' });
+          await safelySetSyncStatus(file, { downloadStatus: 'downloaded', indexStatus: 'indexed', coursePath: file.coursePath || '' });
           continue;
         }
 
@@ -251,13 +277,13 @@ export class CourseMaterialService {
         await db.transaction(async () => {
           await db.prepare('DELETE FROM course_document_chunks WHERE drive_file_id = ?').run(file.id);
           await db.prepare(`
-            INSERT INTO course_documents (drive_file_id, name, mime_type, modified_time, checksum, web_view_link, chunk_count, indexed_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO course_documents (drive_file_id, name, course_path, mime_type, modified_time, checksum, web_view_link, chunk_count, indexed_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(drive_file_id) DO UPDATE SET
-              name = excluded.name, mime_type = excluded.mime_type, modified_time = excluded.modified_time,
+              name = excluded.name, course_path = excluded.course_path, mime_type = excluded.mime_type, modified_time = excluded.modified_time,
               checksum = excluded.checksum, web_view_link = excluded.web_view_link,
               chunk_count = excluded.chunk_count, indexed_at = excluded.indexed_at
-          `).run(file.id, file.name, file.mimeType, file.modifiedTime || null, checksum, file.webViewLink || null, chunks.length, Date.now());
+          `).run(file.id, file.name, file.coursePath || '', file.mimeType, file.modifiedTime || null, checksum, file.webViewLink || null, chunks.length, Date.now());
 
           const insertBatchSize = 100;
           for (let offset = 0; offset < chunks.length; offset += insertBatchSize) {
@@ -278,7 +304,7 @@ export class CourseMaterialService {
           }
         });
         result.indexed++;
-        await safelySetSyncStatus(file, { downloadStatus: 'downloaded', indexStatus: 'indexed', downloadedBytes: pdf.length });
+        await safelySetSyncStatus(file, { downloadStatus: 'downloaded', indexStatus: 'indexed', downloadedBytes: pdf.length, coursePath: file.coursePath || '' });
       } catch (error: any) {
         result.failures++;
         if (downloadCompleted) result.indexFailures++;
@@ -286,11 +312,12 @@ export class CourseMaterialService {
         await safelySetSyncStatus(file, {
           downloadStatus: downloadCompleted ? 'downloaded' : 'failed',
           indexStatus: hadIndexedVersion ? 'stale' : downloadCompleted ? 'failed' : 'pending',
+          coursePath: file.coursePath || '',
           errorStage: downloadCompleted ? 'index' : 'download',
           errorMessage: error?.message || 'Processing failed.',
         });
         const failureStage = downloadCompleted ? 'index' : 'download';
-        console.warn(`[CourseMaterials] Could not ${failureStage} Drive file ${file.id}: ${error?.message || 'processing failed'}`);
+        console.warn(`[CourseMaterials] Could not ${failureStage} Drive file ${file.id} (${file.coursePath || 'department root'} / ${file.name}): ${error?.message || 'processing failed'}`);
       }
     }
 
@@ -318,6 +345,7 @@ export class CourseMaterialService {
     const boundedLimit = Math.min(Math.max(1, Math.floor(limit) || 1), 500);
     const rows = await db.prepare(`
       SELECT drive_file_id AS fileId, name, download_status AS downloadStatus,
+        course_path AS coursePath,
         index_status AS indexStatus, downloaded_bytes AS downloadedBytes,
         error_stage AS errorStage, error_message AS errorMessage, updated_at AS updatedAt
       FROM course_sync_file_status
@@ -327,6 +355,7 @@ export class CourseMaterialService {
     return rows.map((row) => ({
       fileId: String(row.fileId),
       name: String(row.name),
+      coursePath: String(row.coursePath || ''),
       downloadStatus: row.downloadStatus === 'downloaded' ? 'downloaded' : 'failed',
       indexStatus: row.indexStatus === 'indexed' ? 'indexed'
         : row.indexStatus === 'failed' ? 'failed'
@@ -376,6 +405,7 @@ export class CourseMaterialService {
       source: {
         fileId: resolved.file.id,
         name: resolved.file.name,
+        coursePath: resolved.file.coursePath || '',
         pageStart: pages[0] || selectedChunks[0].pageStart,
         pageEnd: pages[pages.length - 1] || selectedChunks[selectedChunks.length - 1].pageEnd,
         text: selectedChunks.map((row) => `[Page ${row.pageStart}${row.pageEnd !== row.pageStart ? `-${row.pageEnd}` : ''}]\n${row.text}`).join('\n\n'),
@@ -387,11 +417,19 @@ export class CourseMaterialService {
   }
 
   public async getRandomStudySource(fileNameQuery?: string): Promise<CourseStudySource | null> {
-    let documents = await db.prepare('SELECT drive_file_id AS id, name FROM course_documents ORDER BY name COLLATE NOCASE').all() as any[];
+    let documents = await db.prepare('SELECT drive_file_id AS id, name, course_path AS coursePath FROM course_documents ORDER BY name COLLATE NOCASE').all() as any[];
     if (fileNameQuery?.trim()) {
       const resolved = await this.resolveDocument(fileNameQuery);
-      if (resolved.kind !== 'found') return null;
-      documents = documents.filter((row) => String(row.id) === resolved.file.id);
+      if (resolved.kind === 'found') {
+        documents = documents.filter((row) => String(row.id) === resolved.file.id);
+      } else if (resolved.kind === 'ambiguous') {
+        const query = normalizeCourseLabel(fileNameQuery);
+        const folderMatches = documents.filter((row) => String(row.coursePath || '').split('/').some((segment: string) => normalizeCourseLabel(segment) === query));
+        if (!folderMatches.length) return null;
+        documents = folderMatches;
+      } else {
+        return null;
+      }
     }
     if (!documents.length) return null;
     const document = documents[Math.min(documents.length - 1, Math.floor(this.random() * documents.length))];
@@ -404,6 +442,7 @@ export class CourseMaterialService {
     return {
       fileId: String(chunk.fileId),
       name: String(document.name),
+      coursePath: String(document.coursePath || ''),
       pageStart: Number(chunk.pageStart),
       pageEnd: Number(chunk.pageEnd),
       text: String(chunk.text).slice(0, 1400),
@@ -447,24 +486,34 @@ export class CourseMaterialService {
 
   public async search(query: string, limit = 5): Promise<CourseSearchResult[]> {
     if (this.syncInFlight) await this.syncInFlight.catch(() => undefined);
-    const terms = uniqueSearchTerms(query);
-    if (terms.length === 0) return [];
+    const courseCodes = extractCourseCodes(query);
+    const courseCodeParts = new Set(courseCodes.flatMap((code) => {
+      const match = code.match(/^([a-z]{2,6})(\d{2,4})$/i);
+      return match ? [match[1], match[2]] : [];
+    }));
+    const terms = uniqueSearchTerms(query).filter((term) => !courseCodeParts.has(term));
+    if (terms.length === 0 && courseCodes.length === 0) return [];
     const queryVector = vectorStore.embed(query);
     const rows = await db.prepare(`
-      SELECT c.drive_file_id AS fileId, d.name, c.page_start AS pageStart, c.page_end AS pageEnd,
+      SELECT c.drive_file_id AS fileId, d.name, d.course_path AS coursePath, c.page_start AS pageStart, c.page_end AS pageEnd,
         c.text, c.embedding
       FROM course_document_chunks c
       JOIN course_documents d ON d.drive_file_id = c.drive_file_id
       ORDER BY d.name COLLATE NOCASE, c.page_start, c.chunk_index
       LIMIT ?
     `).all(MAX_SEARCH_ROWS) as any[];
-    return rows.map((row) => ({
+    return rows.filter((row) => {
+      if (!courseCodes.length) return true;
+      const metadataAndText = `${String(row.coursePath || '')} ${String(row.name || '')} ${String(row.text || '')}`;
+      return courseCodes.every((code) => hasCourseCode(metadataAndText, code));
+    }).map((row) => ({
       fileId: String(row.fileId),
       name: String(row.name),
+      coursePath: String(row.coursePath || ''),
       pageStart: Number(row.pageStart),
       pageEnd: Number(row.pageEnd),
       text: String(row.text),
-      score: scoreCourseChunk(terms, queryVector, row),
+      score: terms.length ? scoreCourseChunk(terms, queryVector, row) : 0.5,
     }))
       .filter((row) => row.score >= 0.13)
       .sort((left, right) => right.score - left.score)
@@ -476,7 +525,8 @@ export class CourseMaterialService {
     if (!results.length) return '';
     const excerpts = results.map((row) => {
       const pages = row.pageStart === row.pageEnd ? `p. ${row.pageStart}` : `pp. ${row.pageStart}–${row.pageEnd}`;
-      return `- ${row.name} (${pages}): ${row.text.slice(0, 850)}`;
+      const course = row.coursePath ? `${row.coursePath} / ` : '';
+      return `- ${course}${row.name} (${pages}): ${row.text.slice(0, 850)}`;
     });
     return [
       '# Course PDF Evidence (retrieved from the departmental Google Drive index)',
@@ -485,11 +535,11 @@ export class CourseMaterialService {
     ].join('\n');
   }
 
-  public async listDocuments(): Promise<Array<{ fileId: string; name: string; indexedAt: number }>> {
+  public async listDocuments(): Promise<Array<{ fileId: string; name: string; coursePath: string; indexedAt: number }>> {
     return await db.prepare(`
-      SELECT drive_file_id AS fileId, name, indexed_at AS indexedAt
+      SELECT drive_file_id AS fileId, name, course_path AS coursePath, indexed_at AS indexedAt
       FROM course_documents ORDER BY name COLLATE NOCASE
-    `).all() as unknown as Array<{ fileId: string; name: string; indexedAt: number }>;
+    `).all() as unknown as Array<{ fileId: string; name: string; coursePath: string; indexedAt: number }>;
   }
 
   public async resolveDocument(nameQuery: string): Promise<
@@ -497,15 +547,23 @@ export class CourseMaterialService {
     | { kind: 'ambiguous'; names: string[] }
     | { kind: 'missing' }
   > {
-    const query = nameQuery.trim().toLocaleLowerCase();
+    const query = normalizeCourseLabel(nameQuery);
     if (!query) return { kind: 'missing' };
     const rows = await db.prepare(`
-      SELECT drive_file_id AS id, name, mime_type AS mimeType, modified_time AS modifiedTime, checksum
+      SELECT drive_file_id AS id, name, course_path AS coursePath, mime_type AS mimeType, modified_time AS modifiedTime, checksum
       FROM course_documents
     `).all() as any[];
     const candidates = rows.map((row) => {
-      const name = String(row.name).toLocaleLowerCase();
-      const score = name === query ? 3 : name.startsWith(query) ? 2 : name.includes(query) ? 1 : 0;
+      const name = normalizeCourseLabel(String(row.name));
+      const coursePath = normalizeCourseLabel(String(row.coursePath || ''));
+      const fullLabel = [coursePath, name].filter(Boolean).join(' ');
+      const score = fullLabel === query ? 5
+        : coursePath === query ? 4
+        : fullLabel.startsWith(query) ? 3
+        : name === query ? 3
+        : fullLabel.includes(query) ? 2
+        : name.includes(query) ? 1
+        : 0;
       return { row, score };
     }).filter((item) => item.score > 0).sort((a, b) => b.score - a.score);
     if (!candidates.length) return { kind: 'missing' };
@@ -515,7 +573,7 @@ export class CourseMaterialService {
     const row = candidates[0].row;
     return {
       kind: 'found',
-      file: { id: String(row.id), name: String(row.name), mimeType: String(row.mimeType), modifiedTime: row.modifiedTime || undefined, md5Checksum: row.checksum || undefined },
+      file: { id: String(row.id), name: String(row.name), coursePath: String(row.coursePath || ''), mimeType: String(row.mimeType), modifiedTime: row.modifiedTime || undefined, md5Checksum: row.checksum || undefined },
     };
   }
 

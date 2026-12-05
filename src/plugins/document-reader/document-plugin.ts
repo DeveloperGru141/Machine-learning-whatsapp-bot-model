@@ -24,15 +24,59 @@ export interface PdfExtractionLimits {
   ocrPageExtractor?: (buffer: Buffer, pageNumber: number, timeoutMs: number) => Promise<string>;
 }
 
-function runBoundedCommand(command: string, args: string[], timeoutMs: number, maxOutputBytes: number): Promise<Buffer> {
+const TRANSIENT_SPAWN_ERRORS = new Set(['EAGAIN', 'EMFILE', 'ENFILE', 'ENOMEM']);
+
+function safeErrorCode(error: unknown): string | undefined {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return typeof code === 'string' && /^[A-Z0-9_]{2,20}$/.test(code) ? code : undefined;
+}
+
+export async function runBoundedCommand(
+  command: string,
+  args: string[],
+  timeoutMs: number,
+  maxOutputBytes: number,
+  spawnImpl: typeof spawn = spawn
+): Promise<Buffer> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await runBoundedCommandOnce(command, args, timeoutMs, maxOutputBytes, spawnImpl);
+    } catch (error) {
+      const code = safeErrorCode(error);
+      if (!code || !TRANSIENT_SPAWN_ERRORS.has(code) || attempt >= 2) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 120 * (attempt + 1)));
+    }
+  }
+}
+
+function runBoundedCommandOnce(
+  command: string,
+  args: string[],
+  timeoutMs: number,
+  maxOutputBytes: number,
+  spawnImpl: typeof spawn
+): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const runUnprivileged = typeof process.getuid === 'function' && process.getuid() === 0;
-    const child = spawn(command, args, {
-      stdio: ['ignore', 'pipe', 'ignore'],
-      windowsHide: true,
-      env: { PATH: process.env.PATH || '/usr/bin:/bin', LANG: 'C.UTF-8', HOME: '/tmp', TMPDIR: '/tmp' },
-      ...(runUnprivileged ? { uid: 65534, gid: 65534 } : {}),
-    });
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawnImpl(command, args, {
+        stdio: ['ignore', 'pipe', 'ignore'],
+        windowsHide: true,
+        env: {
+          PATH: process.env.PATH || '/usr/bin:/bin',
+          LANG: 'C.UTF-8',
+          HOME: '/tmp',
+          TMPDIR: '/tmp',
+          OMP_THREAD_LIMIT: '1',
+          OMP_NUM_THREADS: '1',
+        },
+        ...(runUnprivileged ? { uid: 65534, gid: 65534 } : {}),
+      });
+    } catch (error) {
+      reject(error);
+      return;
+    }
     const chunks: Buffer[] = [];
     let outputBytes = 0;
     let settled = false;
@@ -50,6 +94,10 @@ function runBoundedCommand(command: string, args: string[], timeoutMs: number, m
       child.kill('SIGKILL');
     }, timeoutMs);
     timer.unref?.();
+    if (!child.stdout) {
+      finish(new Error('PDF OCR process did not expose an output stream.'));
+      return;
+    }
     child.stdout.on('data', (chunk: Buffer) => {
       const remaining = maxOutputBytes - outputBytes;
       if (remaining > 0) {
@@ -63,9 +111,14 @@ function runBoundedCommand(command: string, args: string[], timeoutMs: number, m
       }
     });
     child.on('error', (error: NodeJS.ErrnoException) => {
-      finish(error.code === 'ENOENT'
-        ? new Error(command === 'tesseract' ? 'PDF OCR is unavailable on this server.' : 'PDF OCR image rendering is unavailable on this server.')
-        : new Error('The PDF OCR process could not be started.'));
+      const code = safeErrorCode(error);
+      const failure = error.code === 'ENOENT'
+        ? new Error(command === 'tesseract'
+          ? `PDF OCR is unavailable on this server${code ? ` (${code})` : ''}.`
+          : `PDF OCR image rendering is unavailable on this server${code ? ` (${code})` : ''}.`)
+        : new Error(`The PDF OCR process could not be started${code ? ` (${code})` : ''}.`);
+      if (code) (failure as NodeJS.ErrnoException).code = code;
+      finish(failure);
     });
     child.on('close', (code) => {
       if (timedOut) return finish(new Error('PDF OCR reached its time limit.'));

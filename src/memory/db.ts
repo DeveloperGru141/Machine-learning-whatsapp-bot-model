@@ -444,6 +444,7 @@ export async function initDatabase() {
     CREATE TABLE IF NOT EXISTS course_documents (
       drive_file_id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
+      course_path TEXT NOT NULL DEFAULT '',
       mime_type TEXT NOT NULL,
       modified_time TEXT,
       checksum TEXT,
@@ -469,6 +470,7 @@ export async function initDatabase() {
     CREATE TABLE IF NOT EXISTS course_sync_file_status (
       drive_file_id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
+      course_path TEXT NOT NULL DEFAULT '',
       modified_time TEXT,
       download_status TEXT NOT NULL CHECK(download_status IN ('downloaded', 'failed')),
       index_status TEXT NOT NULL CHECK(index_status IN ('indexed', 'failed', 'pending', 'stale')),
@@ -554,6 +556,14 @@ export async function initDatabase() {
   `);
 
   // Safe migration for existing databases
+  for (const table of ['course_documents', 'course_sync_file_status']) {
+    try {
+      await db.exec(`ALTER TABLE ${table} ADD COLUMN course_path TEXT NOT NULL DEFAULT '';`);
+    } catch {
+      // The course path was added by an earlier startup.
+    }
+  }
+
   try {
     await db.exec(`ALTER TABLE contacts ADD COLUMN is_introduced INTEGER DEFAULT 0;`);
   } catch {

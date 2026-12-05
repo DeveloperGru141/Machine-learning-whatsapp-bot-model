@@ -37,11 +37,11 @@ export function createCourseMaterialsPlugin(
         if (!results.length) {
           return { success: true, message: 'No indexed course PDF contains a strong match for that question. Do not claim a course-specific answer from the Drive materials.', data: { results: [] } };
         }
-        const excerpts = results.map((row, index) => `Excerpt ${index + 1} — ${row.name}, page ${row.pageStart}${row.pageEnd !== row.pageStart ? `-${row.pageEnd}` : ''}\n${row.text.slice(0, 1_000)}`);
+        const excerpts = results.map((row, index) => `Excerpt ${index + 1} — ${row.coursePath ? `${row.coursePath} / ` : ''}${row.name}, page ${row.pageStart}${row.pageEnd !== row.pageStart ? `-${row.pageEnd}` : ''}\n${row.text.slice(0, 1_000)}`);
         return {
           success: true,
           message: `Found ${results.length} relevant excerpt(s) in the indexed departmental course PDFs. Cite the exact PDF filename and page number in your answer.\n\n${excerpts.join('\n\n')}`,
-          data: { sources: results.map(({ fileId, name, pageStart, pageEnd, score }) => ({ fileId, name, pageStart, pageEnd, score })) },
+          data: { sources: results.map(({ fileId, name, coursePath, pageStart, pageEnd, score }) => ({ fileId, name, coursePath, pageStart, pageEnd, score })) },
         };
       },
     },
@@ -52,7 +52,7 @@ export function createCourseMaterialsPlugin(
       execute: async (): Promise<ToolResult> => {
         const files = await service.listDocuments();
         return files.length
-          ? { success: true, message: `Indexed course PDFs (${files.length}):\n${files.map((file) => `- ${file.name}`).join('\n')}`, data: { count: files.length } }
+          ? { success: true, message: `Indexed course PDFs (${files.length}):\n${files.map((file) => `- ${file.coursePath ? `${file.coursePath} / ` : ''}${file.name}`).join('\n')}`, data: { count: files.length } }
           : { success: true, message: 'No course PDFs have been indexed yet. The Google Drive adapter may need its folder and service-account credentials configured.', data: { count: 0 } };
       },
     },
@@ -72,10 +72,10 @@ export function createCourseMaterialsPlugin(
         const lines = [
           `Drive PDF status: ${statuses.length} recorded; ${indexed.length} searchable; ${failedDownloads.length} download failures; ${failedIndexes.length} downloaded but not indexed; ${stale.length} with an older searchable version.`,
         ];
-        if (indexed.length) lines.push(`Searchable PDFs:\n${indexed.slice(0, 20).map((file) => `- ${file.name}${file.downloadedBytes ? ` (${file.downloadedBytes.toLocaleString()} bytes)` : ''}`).join('\n')}`);
+        if (indexed.length) lines.push(`Searchable PDFs:\n${indexed.slice(0, 20).map((file) => `- ${file.coursePath ? `${file.coursePath} / ` : ''}${file.name}${file.downloadedBytes ? ` (${file.downloadedBytes.toLocaleString()} bytes)` : ''}`).join('\n')}`);
         const needsAttention = statuses.filter((file) => file.indexStatus !== 'indexed');
         if (needsAttention.length) {
-          lines.push(`Needs attention:\n${needsAttention.slice(0, 20).map((file) => `- ${file.name}: ${file.errorMessage || (file.indexStatus === 'pending' ? 'download succeeded; indexing is pending' : file.indexStatus)}`).join('\n')}`);
+          lines.push(`Needs attention:\n${needsAttention.slice(0, 20).map((file) => `- ${file.coursePath ? `${file.coursePath} / ` : ''}${file.name}: ${file.errorMessage || (file.indexStatus === 'pending' ? 'download succeeded; indexing is pending' : file.indexStatus)}`).join('\n')}`);
         }
         if (statuses.length >= 500) lines.push('Showing the latest 500 recorded files.');
         return { success: true, message: lines.join('\n\n'), data: { listed: statuses.length, indexed: indexed.length, downloadFailures: failedDownloads.length, indexFailures: failedIndexes.length, stale: stale.length } };
@@ -105,8 +105,8 @@ export function createCourseMaterialsPlugin(
           : `This is a representative sample of ${source.selectedChunks} of ${source.totalChunks} indexed sections; mention that coverage is partial.`;
         return {
           success: true,
-          message: `Summarize "${source.name}" in plain language for a student. Explain the main ideas, define key terms simply, add a small example only when supported by the source, and finish with a short recap. Keep facts grounded in the provided pages and cite the PDF/page numbers. ${coverage}`,
-          data: `${source.name} (${pageLabel})\n${source.text}`,
+          message: `Summarize "${source.name}"${source.coursePath ? ` from ${source.coursePath}` : ''} in plain language for a student. Explain the main ideas, define key terms simply, add a small example only when supported by the source, and finish with a short recap. Keep facts grounded in the provided pages and cite the PDF/page numbers. ${coverage}`,
+          data: `${source.coursePath ? `${source.coursePath} / ` : ''}${source.name} (${pageLabel})\n${source.text}`,
         };
       },
     },
@@ -133,8 +133,8 @@ export function createCourseMaterialsPlugin(
         const pages = source.pageStart === source.pageEnd ? `page ${source.pageStart}` : `pages ${source.pageStart}-${source.pageEnd}`;
         return {
           success: true,
-          message: `Ask the student exactly one likely exam-style practice question that can be answered from the following source. Do not reveal the answer or invent material outside it. Keep it short, cite "${source.name}" ${pages}, and let the student answer before giving feedback. The source has been saved privately for grading the next reply.`,
-          data: `${source.name} (${pages})\n${source.text}`,
+          message: `Ask the student exactly one likely exam-style practice question that can be answered from the following source. Do not reveal the answer or invent material outside it. Keep it short, cite "${source.coursePath ? `${source.coursePath} / ` : ''}${source.name}" ${pages}, and let the student answer before giving feedback. The source has been saved privately for grading the next reply.`,
+          data: `${source.coursePath ? `${source.coursePath} / ` : ''}${source.name} (${pages})\n${source.text}`,
         };
       },
     },
@@ -209,7 +209,8 @@ export function createCourseMaterialsPlugin(
         const fileName = displayName(resolved.file.name.toLowerCase().endsWith('.pdf') ? resolved.file.name : `${resolved.file.name}.pdf`);
         const sent = await ctx.sock.sendMessage(ctx.chatJid, { document: pdf, mimetype: GOOGLE_PDF_MIME, fileName });
         if (!sent?.key?.id) return { success: false, message: `The PDF "${fileName}" was fetched, but WhatsApp did not acknowledge sending it.` };
-        return { success: true, message: `WhatsApp accepted "${fileName}" for delivery to this chat.`, data: { fileName, bytes: pdf.length, stanzaId: sent.key.id } };
+        const courseLabel = resolved.file.coursePath ? `${resolved.file.coursePath} / ` : '';
+        return { success: true, message: `WhatsApp accepted "${courseLabel}${fileName}" for delivery to this chat.`, data: { fileName, coursePath: resolved.file.coursePath || '', bytes: pdf.length, stanzaId: sent.key.id } };
       },
     },
     {

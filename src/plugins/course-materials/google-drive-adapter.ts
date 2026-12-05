@@ -16,6 +16,8 @@ export interface DriveCourseFile {
   id: string;
   name: string;
   mimeType: string;
+  /** Folder path relative to the configured department folder, with course folders first. */
+  coursePath?: string;
   size?: number;
   modifiedTime?: string;
   md5Checksum?: string;
@@ -51,6 +53,10 @@ function base64Url(value: Buffer | string): string {
 function validateFileId(fileId: string): string {
   if (!/^[A-Za-z0-9_-]{5,200}$/.test(fileId)) throw new Error('Google Drive returned an invalid file identifier.');
   return fileId;
+}
+
+function safeFolderSegment(value: string): string {
+  return value.replace(/[\/\\\u0000-\u001f\u007f]/g, '／').trim().slice(0, 180);
 }
 
 async function readBounded(response: Response, limit: number): Promise<Buffer> {
@@ -186,14 +192,17 @@ export class GoogleDriveAdapter implements CourseDriveSource {
     }
     this.lastListingComplete = true;
     const files: DriveCourseFile[] = [];
-    const folders = [validateFileId(this.options.folderId)];
+    const folders: Array<{ id: string; coursePath: string }> = [
+      { id: validateFileId(this.options.folderId), coursePath: '' },
+    ];
     const visitedFolders = new Set<string>();
     const supportedTypes = new Set([GOOGLE_PDF_MIME, GOOGLE_DOC_MIME]);
     let scannedEntries = 0;
 
     // Walk nested folders too, so departments can organize materials by course.
     scanFolders: while (folders.length > 0 && files.length < this.maxFiles && visitedFolders.size < MAX_DRIVE_FOLDERS) {
-      const parentId = folders.shift()!;
+      const parent = folders.shift()!;
+      const parentId = parent.id;
       if (visitedFolders.has(parentId)) continue;
       visitedFolders.add(parentId);
       let pageToken = '';
@@ -221,9 +230,20 @@ export class GoogleDriveAdapter implements CourseDriveSource {
           if (!item || typeof item.id !== 'string' || typeof item.name !== 'string') continue;
           const id = validateFileId(item.id);
           if (item.mimeType === 'application/vnd.google-apps.folder') {
-            if (!visitedFolders.has(id)) folders.push(id);
+            if (!visitedFolders.has(id)) {
+              const segment = safeFolderSegment(item.name);
+              folders.push({
+                id,
+                coursePath: [parent.coursePath, segment].filter(Boolean).join(' / ').slice(0, 1200),
+              });
+            }
           } else if (supportedTypes.has(item.mimeType || '')) {
-            files.push({ ...item, id, name: item.name.slice(0, 500) });
+            files.push({
+              ...item,
+              id,
+              name: item.name.slice(0, 500),
+              coursePath: parent.coursePath,
+            });
             if (files.length >= this.maxFiles) {
               this.lastListingComplete = false;
               break scanFolders;

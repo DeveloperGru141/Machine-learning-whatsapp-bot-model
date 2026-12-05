@@ -15,12 +15,13 @@ function response(content, finishReason = 'stop', toolCalls) {
 }
 
 async function testHarnessContinuations() {
-  const [{ AgentHarness, boundToolOutput }, { llmClient, groqClients }, { contextManager, truncatePreservingEnds }, { pluginRegistry }, { analyticsEngine }] = await Promise.all([
+  const [{ AgentHarness, boundToolOutput }, { llmClient, groqClients }, { contextManager, truncatePreservingEnds }, { pluginRegistry }, { analyticsEngine }, { db }] = await Promise.all([
     import('../dist/agent/harness.js'),
     import('../dist/agent/llm-client.js'),
     import('../dist/core/context-manager.js'),
     import('../dist/plugins/registry.js'),
     import('../dist/core/analytics.js'),
+    import('../dist/memory/db.js'),
   ]);
 
   const harness = new AgentHarness();
@@ -33,6 +34,7 @@ async function testHarnessContinuations() {
   const calls = [];
   const replies = [];
   const ownerJid = '2348108574293@s.whatsapp.net';
+  await db.prepare('DELETE FROM study_reminder_history WHERE chat_jid = ?').run(ownerJid);
   const context = {
     sock: { user: { id: ownerJid }, sendPresenceUpdate: async () => {} },
     chatJid: ownerJid,
@@ -79,8 +81,14 @@ async function testHarnessContinuations() {
     llmClient.chatCompletion = async () => response('Binary search repeatedly halves a sorted search interval.');
     await harness.handleMessage('Explain binary search', context);
     const studyReply = replies.pop();
-    assert.match(studyReply, /📚 Study nudge:/, 'Every study answer path must append one reminder.');
+    assert.match(studyReply, /📚 Study nudge:/, 'A qualifying study answer can receive an occasional reminder.');
     assert.strictEqual((studyReply.match(/Study nudge:/g) || []).length, 1, 'Study answers must not receive duplicate reminders.');
+
+    calls.length = 0;
+    llmClient.chatCompletion = async () => response('Sorting is an operation that arranges values according to an order.');
+    await harness.handleMessage('Explain sorting algorithms', context);
+    const nextStudyReply = replies.pop();
+    assert.doesNotMatch(nextStudyReply, /Study nudge:/, 'The harness must not append a nudge to every academic reply.');
 
     calls.length = 0;
     pluginRegistry.getRelevantToolDefinitions = async () => [{ function: { name: 'simulated_tool', parameters: { type: 'object', properties: {} } } }];

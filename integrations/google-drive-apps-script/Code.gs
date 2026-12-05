@@ -50,20 +50,31 @@ function doPost(event) {
     }
     return jsonOutput({ ok: false, error: 'unsupported_action' });
   } catch (error) {
-    console.error('Course Drive bridge request failed: ' + String(error && error.message || 'unknown error'));
-    return jsonOutput({ ok: false, error: 'request_failed' });
+    const errorCode = safeBridgeErrorCode(error);
+    console.error('Course Drive bridge request failed (' + errorCode + ').');
+    return jsonOutput({ ok: false, error: errorCode });
   }
 }
 
+function safeBridgeErrorCode(error) {
+  const message = String(error && error.message || '').toLowerCase();
+  if (message.indexOf('outside the configured course folder') >= 0) return 'file_outside_folder';
+  if (message.indexOf('exceeds the 10 mib bridge limit') >= 0 || message.indexOf('too large') >= 0) return 'pdf_size_limit';
+  if (message.indexOf('only pdf files') >= 0 || message.indexOf('supported') >= 0) return 'unsupported_file';
+  if (message.indexOf('permission') >= 0 || message.indexOf('access denied') >= 0 || message.indexOf('not authorized') >= 0) return 'drive_permission';
+  return 'request_failed';
+}
+
 function listCourseFiles(rootFolderId) {
-  const pending = [rootFolderId];
+  const pending = [{ id: rootFolderId, coursePath: '' }];
   const visited = {};
   const files = [];
   let scannedItems = 0;
   let complete = true;
 
   scan: while (pending.length > 0 && Object.keys(visited).length < MAX_FOLDERS && files.length < MAX_FILES) {
-    const folderId = pending.shift();
+    const current = pending.shift();
+    const folderId = current.id;
     if (visited[folderId]) continue;
     visited[folderId] = true;
     const folder = DriveApp.getFolderById(folderId);
@@ -81,6 +92,7 @@ function listCourseFiles(rootFolderId) {
         id: file.getId(),
         name: file.getName().slice(0, 500),
         mimeType: mimeType,
+        coursePath: current.coursePath,
         size: file.getSize(),
         modifiedTime: file.getLastUpdated().toISOString(),
         webViewLink: file.getUrl(),
@@ -99,7 +111,11 @@ function listCourseFiles(rootFolderId) {
         break scan;
       }
       const child = childFolders.next();
-      if (!visited[child.getId()]) pending.push(child.getId());
+      if (!visited[child.getId()]) {
+        const segment = child.getName().replace(/[\/\\\u0000-\u001f\u007f]/g, '／').trim().slice(0, 180);
+        const coursePath = [current.coursePath, segment].filter(Boolean).join(' / ').slice(0, 1200);
+        pending.push({ id: child.getId(), coursePath: coursePath });
+      }
     }
   }
   if (pending.length > 0) complete = false;
