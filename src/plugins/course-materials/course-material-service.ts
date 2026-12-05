@@ -27,10 +27,61 @@ export interface CourseSearchResult {
 
 export interface CourseSyncResult {
   listed: number;
+  downloaded: number;
   indexed: number;
   skipped: number;
   removed: number;
   failures: number;
+  downloadFailures: number;
+  indexFailures: number;
+}
+
+export interface CourseSyncFileStatus {
+  fileId: string;
+  name: string;
+  downloadStatus: 'downloaded' | 'failed';
+  indexStatus: 'indexed' | 'failed' | 'pending' | 'stale';
+  downloadedBytes: number | null;
+  errorStage: 'download' | 'index' | null;
+  errorMessage: string | null;
+  updatedAt: number;
+}
+
+export interface CourseStudySource {
+  fileId: string;
+  name: string;
+  pageStart: number;
+  pageEnd: number;
+  text: string;
+}
+
+export interface CourseSummarySource extends CourseStudySource {
+  complete: boolean;
+  selectedChunks: number;
+  totalChunks: number;
+}
+
+export interface PendingCourseDrill {
+  sourceText: string;
+  fileName: string;
+  pageStart: number;
+  pageEnd: number;
+  createdAt: number;
+}
+
+const SUMMARY_SOURCE_CHAR_LIMIT = 9_000;
+const STUDY_DRILL_TTL_MS = 24 * 60 * 60 * 1000;
+
+/** Avoid grading greetings, new questions, and requests to start/stop another drill as quiz answers. */
+export function isLikelyCourseDrillAnswer(message: string): boolean {
+  const text = (message || '').trim();
+  if (!text) return false;
+  if (/^(?:i don't know|i do not know|idk|no idea|skip|pass|stop quiz|stop drill|cancel quiz|cancel drill)$/i.test(text)) return true;
+  if (/\b(?:quiz me|test me|drill me|another question|another practice question|next question|start a quiz|start a drill)\b/i.test(text)) return false;
+  if (/^(?:hi|hello|hey|thanks|thank you|good morning|good evening)\b[!. ]*$/i.test(text)) return false;
+  if (/^(?:what|why|how|when|where|who|which|can you|could you|please explain|explain|define|summari[sz]e|tell me)\b/i.test(text)) return false;
+  if (text.includes('?')) return false;
+  return true;
 }
 
 export function parsePdfPages(extracted: string): CoursePageText[] {
@@ -94,7 +145,10 @@ export class CourseMaterialService {
       maxPages: 300,
       maxOutputBytes: 6 * 1024 * 1024,
       timeoutMs: 45_000,
-    })
+      maxOcrPages: 100,
+      ocrTimeoutMs: 180_000,
+    }),
+    private readonly random: () => number = Math.random
   ) {}
 
   public syncFromDrive(): Promise<CourseSyncResult> {
@@ -105,20 +159,81 @@ export class CourseMaterialService {
 
   private async syncImpl(): Promise<CourseSyncResult> {
     const files = await this.drive.listCoursePdfs();
-    const result: CourseSyncResult = { listed: files.length, indexed: 0, skipped: 0, removed: 0, failures: 0 };
+    const result: CourseSyncResult = {
+      listed: files.length, downloaded: 0, indexed: 0, skipped: 0, removed: 0,
+      failures: 0, downloadFailures: 0, indexFailures: 0,
+    };
     const seen = new Set<string>();
+
+    const setSyncStatus = async (
+      file: DriveCourseFile,
+      status: {
+        downloadStatus: 'downloaded' | 'failed';
+        indexStatus: 'indexed' | 'failed' | 'pending' | 'stale';
+        downloadedBytes?: number | null;
+        errorStage?: 'download' | 'index' | null;
+        errorMessage?: string | null;
+      }
+    ) => {
+      const safeMessage = status.errorMessage
+        ? /token|secret|credential|private.?key|authorization|bearer/i.test(status.errorMessage)
+          ? 'Drive processing failed; the owner can inspect server diagnostics.'
+          : status.errorMessage.replace(/[\r\n\u0000-\u001f]/g, ' ').slice(0, 240)
+        : null;
+      await db.prepare(`
+        INSERT INTO course_sync_file_status
+          (drive_file_id, name, modified_time, download_status, index_status, downloaded_bytes, error_stage, error_message, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(drive_file_id) DO UPDATE SET
+          name = excluded.name,
+          modified_time = excluded.modified_time,
+          download_status = excluded.download_status,
+          index_status = excluded.index_status,
+          downloaded_bytes = COALESCE(excluded.downloaded_bytes, course_sync_file_status.downloaded_bytes),
+          error_stage = excluded.error_stage,
+          error_message = excluded.error_message,
+          updated_at = excluded.updated_at
+      `).run(
+        file.id,
+        file.name,
+        file.modifiedTime || null,
+        status.downloadStatus,
+        status.indexStatus,
+        status.downloadedBytes ?? null,
+        status.errorStage ?? null,
+        safeMessage,
+        Date.now()
+      );
+    };
+    const safelySetSyncStatus = async (
+      file: DriveCourseFile,
+      status: Parameters<typeof setSyncStatus>[1]
+    ) => {
+      try {
+        await setSyncStatus(file, status);
+      } catch {
+        console.warn('[CourseMaterials] Could not persist one Drive file status update.');
+      }
+    };
 
     for (const file of files) {
       seen.add(file.id);
+      let downloadCompleted = false;
+      let hadIndexedVersion = false;
       try {
         const checksum = file.md5Checksum || `${file.modifiedTime || ''}:${file.size || ''}`;
         const existing = await db.prepare('SELECT checksum FROM course_documents WHERE drive_file_id = ?').get(file.id) as { checksum: string | null } | undefined;
+        hadIndexedVersion = Boolean(existing);
         if (existing && existing.checksum === checksum) {
           result.skipped++;
+          await safelySetSyncStatus(file, { downloadStatus: 'downloaded', indexStatus: 'indexed' });
           continue;
         }
 
         const pdf = await this.drive.downloadPdf(file);
+        downloadCompleted = true;
+        result.downloaded++;
+        await safelySetSyncStatus(file, { downloadStatus: 'downloaded', indexStatus: 'pending', downloadedBytes: pdf.length });
         const extracted = await this.extractPdf(pdf);
         if (extracted.length > MAX_INDEXED_TEXT_CHARS) {
           throw new Error('Extracted course material is too large for the configured index limit.');
@@ -163,9 +278,19 @@ export class CourseMaterialService {
           }
         });
         result.indexed++;
+        await safelySetSyncStatus(file, { downloadStatus: 'downloaded', indexStatus: 'indexed', downloadedBytes: pdf.length });
       } catch (error: any) {
         result.failures++;
-        console.warn(`[CourseMaterials] Could not index Drive file ${file.id}: ${error?.message || 'processing failed'}`);
+        if (downloadCompleted) result.indexFailures++;
+        else result.downloadFailures++;
+        await safelySetSyncStatus(file, {
+          downloadStatus: downloadCompleted ? 'downloaded' : 'failed',
+          indexStatus: hadIndexedVersion ? 'stale' : downloadCompleted ? 'failed' : 'pending',
+          errorStage: downloadCompleted ? 'index' : 'download',
+          errorMessage: error?.message || 'Processing failed.',
+        });
+        const failureStage = downloadCompleted ? 'index' : 'download';
+        console.warn(`[CourseMaterials] Could not ${failureStage} Drive file ${file.id}: ${error?.message || 'processing failed'}`);
       }
     }
 
@@ -179,13 +304,145 @@ export class CourseMaterialService {
         await db.transaction(async () => {
           await db.prepare('DELETE FROM course_document_chunks WHERE drive_file_id = ?').run(row.drive_file_id);
           await db.prepare('DELETE FROM course_documents WHERE drive_file_id = ?').run(row.drive_file_id);
+          await db.prepare('DELETE FROM course_sync_file_status WHERE drive_file_id = ?').run(row.drive_file_id);
         });
         result.removed++;
       }
     }
 
-    console.log(`[CourseMaterials] Drive sync complete: ${result.indexed} indexed, ${result.skipped} unchanged, ${result.removed} removed, ${result.failures} failed.`);
+    console.log(`[CourseMaterials] Drive sync complete: ${result.listed} listed, ${result.downloaded} downloaded, ${result.indexed} indexed, ${result.skipped} unchanged, ${result.downloadFailures} download failures, ${result.indexFailures} index failures, ${result.removed} removed.`);
     return result;
+  }
+
+  public async getSyncFileStatuses(limit = 100): Promise<CourseSyncFileStatus[]> {
+    const boundedLimit = Math.min(Math.max(1, Math.floor(limit) || 1), 500);
+    const rows = await db.prepare(`
+      SELECT drive_file_id AS fileId, name, download_status AS downloadStatus,
+        index_status AS indexStatus, downloaded_bytes AS downloadedBytes,
+        error_stage AS errorStage, error_message AS errorMessage, updated_at AS updatedAt
+      FROM course_sync_file_status
+      ORDER BY CASE WHEN index_status = 'indexed' THEN 1 ELSE 0 END, updated_at DESC, name COLLATE NOCASE
+      LIMIT ?
+    `).all(boundedLimit) as any[];
+    return rows.map((row) => ({
+      fileId: String(row.fileId),
+      name: String(row.name),
+      downloadStatus: row.downloadStatus === 'downloaded' ? 'downloaded' : 'failed',
+      indexStatus: row.indexStatus === 'indexed' ? 'indexed'
+        : row.indexStatus === 'failed' ? 'failed'
+        : row.indexStatus === 'stale' ? 'stale'
+        : 'pending',
+      downloadedBytes: row.downloadedBytes == null ? null : Number(row.downloadedBytes),
+      errorStage: row.errorStage === 'download' || row.errorStage === 'index' ? row.errorStage : null,
+      errorMessage: row.errorMessage == null ? null : String(row.errorMessage),
+      updatedAt: Number(row.updatedAt),
+    }));
+  }
+
+  public async getSummarySource(fileName: string, maxChars = SUMMARY_SOURCE_CHAR_LIMIT): Promise<
+    | { kind: 'found'; source: CourseSummarySource }
+    | { kind: 'ambiguous'; names: string[] }
+    | { kind: 'missing' }
+  > {
+    const resolved = await this.resolveDocument(fileName);
+    if (resolved.kind !== 'found') return resolved;
+    const rows = await db.prepare(`
+      SELECT page_start AS pageStart, page_end AS pageEnd, text
+      FROM course_document_chunks WHERE drive_file_id = ?
+      ORDER BY chunk_index
+    `).all(resolved.file.id) as any[];
+    if (!rows.length) return { kind: 'missing' };
+    const safeLimit = Math.min(Math.max(1000, maxChars), 18_000);
+    const totalChars = rows.reduce((total, row) => total + String(row.text || '').length, 0);
+    const complete = totalChars <= safeLimit;
+    let selected = rows;
+    if (!complete) {
+      const count = Math.max(1, Math.floor(safeLimit / CHUNK_CHARS));
+      selected = Array.from({ length: count }, (_, index) => {
+        const offset = count === 1 ? 0 : Math.round(index * (rows.length - 1) / (count - 1));
+        return rows[offset];
+      });
+    }
+    let remainingChars = safeLimit;
+    const selectedChunks = selected.map((row) => {
+      const text = String(row.text || '').slice(0, remainingChars);
+      remainingChars -= text.length;
+      return { pageStart: Number(row.pageStart), pageEnd: Number(row.pageEnd), text };
+    }).filter((row) => row.text.trim());
+    const pageNumbers = selectedChunks.flatMap((row) => [row.pageStart, row.pageEnd]);
+    const pages = Array.from(new Set(pageNumbers)).sort((a, b) => a - b);
+    return {
+      kind: 'found',
+      source: {
+        fileId: resolved.file.id,
+        name: resolved.file.name,
+        pageStart: pages[0] || selectedChunks[0].pageStart,
+        pageEnd: pages[pages.length - 1] || selectedChunks[selectedChunks.length - 1].pageEnd,
+        text: selectedChunks.map((row) => `[Page ${row.pageStart}${row.pageEnd !== row.pageStart ? `-${row.pageEnd}` : ''}]\n${row.text}`).join('\n\n'),
+        complete,
+        selectedChunks: selectedChunks.length,
+        totalChunks: rows.length,
+      },
+    };
+  }
+
+  public async getRandomStudySource(fileNameQuery?: string): Promise<CourseStudySource | null> {
+    let documents = await db.prepare('SELECT drive_file_id AS id, name FROM course_documents ORDER BY name COLLATE NOCASE').all() as any[];
+    if (fileNameQuery?.trim()) {
+      const resolved = await this.resolveDocument(fileNameQuery);
+      if (resolved.kind !== 'found') return null;
+      documents = documents.filter((row) => String(row.id) === resolved.file.id);
+    }
+    if (!documents.length) return null;
+    const document = documents[Math.min(documents.length - 1, Math.floor(this.random() * documents.length))];
+    const chunks = await db.prepare(`
+      SELECT drive_file_id AS fileId, page_start AS pageStart, page_end AS pageEnd, text
+      FROM course_document_chunks WHERE drive_file_id = ? ORDER BY chunk_index
+    `).all(String(document.id)) as any[];
+    if (!chunks.length) return null;
+    const chunk = chunks[Math.min(chunks.length - 1, Math.floor(this.random() * chunks.length))];
+    return {
+      fileId: String(chunk.fileId),
+      name: String(document.name),
+      pageStart: Number(chunk.pageStart),
+      pageEnd: Number(chunk.pageEnd),
+      text: String(chunk.text).slice(0, 1400),
+    };
+  }
+
+  public async setPendingStudyDrill(chatJid: string, source: CourseStudySource, now = Date.now()): Promise<void> {
+    await db.prepare(`
+      INSERT INTO course_study_drill_sessions (chat_jid, source_text, file_name, page_start, page_end, created_at, expires_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(chat_jid) DO UPDATE SET
+        source_text = excluded.source_text, file_name = excluded.file_name,
+        page_start = excluded.page_start, page_end = excluded.page_end,
+        created_at = excluded.created_at, expires_at = excluded.expires_at
+    `).run(chatJid, source.text, source.name, source.pageStart, source.pageEnd, now, now + STUDY_DRILL_TTL_MS);
+  }
+
+  public async getPendingStudyDrill(chatJid: string, now = Date.now()): Promise<PendingCourseDrill | null> {
+    const row = await db.prepare(`
+      SELECT source_text AS sourceText, file_name AS fileName, page_start AS pageStart,
+        page_end AS pageEnd, created_at AS createdAt, expires_at AS expiresAt
+      FROM course_study_drill_sessions WHERE chat_jid = ?
+    `).get(chatJid) as any;
+    if (!row) return null;
+    if (Number(row.expiresAt) <= now) {
+      await this.clearPendingStudyDrill(chatJid);
+      return null;
+    }
+    return {
+      sourceText: String(row.sourceText),
+      fileName: String(row.fileName),
+      pageStart: Number(row.pageStart),
+      pageEnd: Number(row.pageEnd),
+      createdAt: Number(row.createdAt),
+    };
+  }
+
+  public async clearPendingStudyDrill(chatJid: string): Promise<void> {
+    await db.prepare('DELETE FROM course_study_drill_sessions WHERE chat_jid = ?').run(chatJid);
   }
 
   public async search(query: string, limit = 5): Promise<CourseSearchResult[]> {

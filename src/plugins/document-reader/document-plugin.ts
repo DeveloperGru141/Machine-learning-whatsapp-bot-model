@@ -1,4 +1,7 @@
 import { spawn } from 'node:child_process';
+import { chown, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import zlib from 'node:zlib';
 import { IPlugin, BotTool, ExecutionContext, ToolResult } from '../types.js';
 import { unwrapMessage } from '../../core/normalizer.js';
@@ -15,9 +18,86 @@ export interface PdfExtractionLimits {
   maxPages?: number;
   maxOutputBytes?: number;
   timeoutMs?: number;
+  maxOcrPages?: number;
+  ocrTimeoutMs?: number;
+  /** Test seam for OCR output; production uses Poppler + Tesseract. */
+  ocrPageExtractor?: (buffer: Buffer, pageNumber: number, timeoutMs: number) => Promise<string>;
 }
 
-/** Extracts real page text with Poppler, bounded by page, output, and runtime limits. */
+function runBoundedCommand(command: string, args: string[], timeoutMs: number, maxOutputBytes: number): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const runUnprivileged = typeof process.getuid === 'function' && process.getuid() === 0;
+    const child = spawn(command, args, {
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
+      env: { PATH: process.env.PATH || '/usr/bin:/bin', LANG: 'C.UTF-8', HOME: '/tmp', TMPDIR: '/tmp' },
+      ...(runUnprivileged ? { uid: 65534, gid: 65534 } : {}),
+    });
+    const chunks: Buffer[] = [];
+    let outputBytes = 0;
+    let settled = false;
+    let timedOut = false;
+    let outputExceeded = false;
+    const finish = (error?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (error) reject(error);
+      else resolve(Buffer.concat(chunks, outputBytes));
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGKILL');
+    }, timeoutMs);
+    timer.unref?.();
+    child.stdout.on('data', (chunk: Buffer) => {
+      const remaining = maxOutputBytes - outputBytes;
+      if (remaining > 0) {
+        const bounded = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+        chunks.push(bounded);
+        outputBytes += bounded.length;
+      }
+      if (chunk.length > remaining) {
+        outputExceeded = true;
+        child.kill('SIGKILL');
+      }
+    });
+    child.on('error', (error: NodeJS.ErrnoException) => {
+      finish(error.code === 'ENOENT'
+        ? new Error(command === 'tesseract' ? 'PDF OCR is unavailable on this server.' : 'PDF OCR image rendering is unavailable on this server.')
+        : new Error('The PDF OCR process could not be started.'));
+    });
+    child.on('close', (code) => {
+      if (timedOut) return finish(new Error('PDF OCR reached its time limit.'));
+      if (outputExceeded) return finish(new Error('PDF OCR output exceeded its safety limit.'));
+      if (code !== 0) return finish(new Error('PDF OCR could not read one of the scanned pages.'));
+      finish();
+    });
+  });
+}
+
+async function extractScannedPageWithTesseract(
+  pdfPath: string,
+  tempDir: string,
+  pageNumber: number,
+  timeoutMs: number
+): Promise<string> {
+  const prefix = path.join(tempDir, `page-${pageNumber}`);
+  await runBoundedCommand('pdftoppm', [
+    '-f', String(pageNumber), '-l', String(pageNumber), '-singlefile', '-scale-to', '2000', '-gray', '-png', pdfPath, prefix,
+  ], Math.min(timeoutMs, 20_000), 1024);
+  const pngPath = `${prefix}.png`;
+  return (await runBoundedCommand('tesseract', [pngPath, 'stdout', '-l', 'eng', '--psm', '3'], timeoutMs, 200_000))
+    .toString('utf8').replace(/\s+/g, ' ').trim();
+}
+
+function pageNeedsOcr(text: string): boolean {
+  const clean = text.trim();
+  const words = clean.match(/[\p{L}\p{N}]{2,}/gu) || [];
+  return clean.length < 30 || words.length < 3;
+}
+
+/** Extracts page text with Poppler and uses bounded Tesseract OCR on sparse/scanned pages. */
 export async function extractTextFromPdf(buffer: Buffer, limits: PdfExtractionLimits = {}): Promise<string> {
   const header = buffer.subarray(0, Math.min(buffer.length, 1024)).toString('latin1');
   if (!header.includes('%PDF-')) {
@@ -26,6 +106,10 @@ export async function extractTextFromPdf(buffer: Buffer, limits: PdfExtractionLi
   const maxPages = Number.isInteger(limits.maxPages) ? Math.min(Math.max(1, limits.maxPages!), 500) : MAX_PDF_PAGES;
   const maxOutputBytes = Number.isInteger(limits.maxOutputBytes) ? Math.min(Math.max(1024, limits.maxOutputBytes!), 8 * 1024 * 1024) : MAX_PDF_OUTPUT_BYTES;
   const timeoutMs = Number.isInteger(limits.timeoutMs) ? Math.min(Math.max(1000, limits.timeoutMs!), 60_000) : PDF_PROCESS_TIMEOUT_MS;
+  const maxOcrPages = Number.isInteger(limits.maxOcrPages) ? Math.min(Math.max(0, limits.maxOcrPages!), 200) : Math.min(maxPages, 100);
+  const ocrTimeoutMs = Number.isInteger(limits.ocrTimeoutMs)
+    ? Math.min(Math.max(1000, limits.ocrTimeoutMs!), 300_000)
+    : Math.min(120_000, timeoutMs * 3);
 
   const extraction = await new Promise<{ output: Buffer; outputLimitReached: boolean }>((resolve, reject) => {
     const runUnprivileged = typeof process.getuid === 'function' && process.getuid() === 0;
@@ -93,17 +177,67 @@ export async function extractTextFromPdf(buffer: Buffer, limits: PdfExtractionLi
   });
 
   const extracted = extraction.output.toString('utf8');
-  const pages = extracted
-    .replace(/\r\n/g, '\n')
-    .split('\f')
-    .map((page, index) => ({ page: index + 1, text: page.replace(/[ \t]+\n/g, '\n').trim() }))
-    .filter((page) => page.text.length > 0)
-    .map((page) => `[Page ${page.page}]\n${page.text}`);
-  const text = pages.join('\n\n').replace(/\n{3,}/g, '\n\n').trim();
-  const pageCount = extracted.split('\f').length - (extracted.endsWith('\f') ? 1 : 0);
+  const rawPages = extracted.replace(/\r\n/g, '\n').split('\f');
+  if (rawPages.length > 1 && rawPages[rawPages.length - 1].trim() === '') rawPages.pop();
+  const pageTexts = rawPages.slice(0, maxPages).map((page) => page.replace(/[ \t]+\n/g, '\n').trim());
+  const pageCount = pageTexts.length;
+  const sparsePageIndexesAll = pageTexts
+    .map((text, index) => pageNeedsOcr(text) ? index : -1)
+    .filter((index) => index >= 0);
+  const sparsePageIndexes = sparsePageIndexesAll.slice(0, maxOcrPages);
+  let ocrLimitReached = sparsePageIndexesAll.length > sparsePageIndexes.length;
+  let ocrIncomplete = false;
+  let ocrFailure: Error | undefined;
+
+  if (sparsePageIndexes.length > 0) {
+    const deadline = Date.now() + ocrTimeoutMs;
+    let tempDir: string | undefined;
+    let pdfPath: string | undefined;
+    try {
+      if (!limits.ocrPageExtractor) {
+        tempDir = await mkdtemp(path.join(os.tmpdir(), 'wa-pdf-ocr-'));
+        if (typeof process.getuid === 'function' && process.getuid() === 0) await chown(tempDir, 65534, 65534);
+        pdfPath = path.join(tempDir, 'source.pdf');
+        await writeFile(pdfPath, buffer, { mode: 0o644 });
+        if (typeof process.getuid === 'function' && process.getuid() === 0) await chown(pdfPath, 65534, 65534);
+      }
+
+      for (const pageIndex of sparsePageIndexes) {
+        const remainingMs = deadline - Date.now();
+        if (remainingMs < 1000) {
+          ocrLimitReached = true;
+          break;
+        }
+        try {
+          const ocrText = limits.ocrPageExtractor
+            ? await limits.ocrPageExtractor(buffer, pageIndex + 1, remainingMs)
+            : await extractScannedPageWithTesseract(pdfPath!, tempDir!, pageIndex + 1, Math.min(remainingMs, 20_000));
+          if (ocrText.trim().length > pageTexts[pageIndex].length) pageTexts[pageIndex] = ocrText.trim();
+        } catch (error) {
+          ocrFailure = error instanceof Error ? error : new Error('PDF OCR failed.');
+          ocrIncomplete = true;
+          if (pageTexts.every((page) => pageNeedsOcr(page))) break;
+        }
+      }
+    } catch (error) {
+      ocrFailure = error instanceof Error ? error : new Error('PDF OCR failed.');
+      ocrIncomplete = true;
+    } finally {
+      if (tempDir) await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+
+  const pages = pageTexts
+    .map((page, index) => page ? `[Page ${index + 1}]\n${page}` : '')
+    .filter(Boolean);
+  let text = pages.join('\n\n').replace(/\n{3,}/g, '\n\n').trim();
+  if (!text && ocrFailure && sparsePageIndexes.length > 0) throw ocrFailure;
   const reachedPageLimit = pageCount >= maxPages;
-  return extraction.outputLimitReached || reachedPageLimit
-    ? `${text}\n\n[PDF extraction was limited by the configured page or output cap.]`.trim()
+  const combinedOutputLimitReached = Buffer.byteLength(text, 'utf8') > maxOutputBytes;
+  const outputTruncated = extraction.outputLimitReached || reachedPageLimit || ocrLimitReached || ocrIncomplete || combinedOutputLimitReached;
+  if (combinedOutputLimitReached) text = Buffer.from(text, 'utf8').subarray(0, maxOutputBytes).toString('utf8');
+  return outputTruncated || reachedPageLimit
+    ? `${text}\n\n[PDF extraction was limited by a page, OCR, or output cap; some content may be missing.]`.trim()
     : text;
 }
 
@@ -194,7 +328,7 @@ export class DocumentReaderPlugin implements IPlugin {
     {
       name: 'read_document',
       description:
-        'Reads text from an attached or quoted PDF, DOCX, TXT, CSV, TSV, JSON, or Markdown file so the bot can answer questions or summarize it. PDF extraction supports normal text PDFs; scanned image-only pages need OCR and will be reported as unreadable.',
+        'Reads text from an attached or quoted PDF, DOCX, TXT, CSV, TSV, JSON, or Markdown file so the bot can answer questions or summarize it. PDF reading uses OCR on sparse or scanned pages when needed, with page, time, and output limits.',
       parameters: {
         type: 'object',
         properties: {

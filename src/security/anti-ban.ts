@@ -225,6 +225,17 @@ export class AntiBanEngine {
     // 1. Group Chat Evaluation
     const isGroupChat = isGroup ?? chatJid.endsWith('@g.us');
     if (isGroupChat) {
+      if (params.isProactiveCheckIn) {
+        try {
+          const permission = await db.prepare(`
+            SELECT 1 AS allowed FROM group_study_checkin_permissions
+            WHERE group_jid = ? AND enabled = 1
+          `).get(chatJid);
+          if (permission) return { allowed: true };
+        } catch {
+          // Keep the usual mention-only rule when permissions cannot be verified.
+        }
+      }
       if (isBotAddedToGroup) {
         return { allowed: true }; // Permitted one-time self-introduction when bot is added
       }

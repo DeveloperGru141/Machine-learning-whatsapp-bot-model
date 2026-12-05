@@ -4,6 +4,7 @@ import { userProfileManager } from '../../memory/user-profiles.js';
 import { BotTool, ExecutionContext, IPlugin, ToolResult } from '../types.js';
 import { courseMaterialService, CourseMaterialService, googleDriveCourseAdapter } from './course-material-service.js';
 import { CourseDriveSource, GOOGLE_PDF_MIME } from './google-drive-adapter.js';
+import { studyCheckInService } from './study-checkins.js';
 
 function displayName(fileName: string): string {
   return path.basename(fileName).replace(/[\r\n\u0000-\u001f]/g, '').slice(0, 180) || 'course-material.pdf';
@@ -56,6 +57,138 @@ export function createCourseMaterialsPlugin(
       },
     },
     {
+      name: 'course_pdf_sync_status',
+      description: 'Reports which departmental Drive PDFs downloaded and indexed successfully, and which ones failed or still have stale indexed content.',
+      parameters: { type: 'object', properties: {} },
+      execute: async (): Promise<ToolResult> => {
+        const statuses = await service.getSyncFileStatuses(500);
+        if (!statuses.length) {
+          return { success: true, message: 'No per-file Drive sync results have been recorded yet. The first sync may still be running.', data: { listed: 0, indexed: 0, failed: 0 } };
+        }
+        const indexed = statuses.filter((file) => file.indexStatus === 'indexed');
+        const failedDownloads = statuses.filter((file) => file.downloadStatus === 'failed');
+        const failedIndexes = statuses.filter((file) => file.indexStatus === 'failed');
+        const stale = statuses.filter((file) => file.indexStatus === 'stale');
+        const lines = [
+          `Drive PDF status: ${statuses.length} recorded; ${indexed.length} searchable; ${failedDownloads.length} download failures; ${failedIndexes.length} downloaded but not indexed; ${stale.length} with an older searchable version.`,
+        ];
+        if (indexed.length) lines.push(`Searchable PDFs:\n${indexed.slice(0, 20).map((file) => `- ${file.name}${file.downloadedBytes ? ` (${file.downloadedBytes.toLocaleString()} bytes)` : ''}`).join('\n')}`);
+        const needsAttention = statuses.filter((file) => file.indexStatus !== 'indexed');
+        if (needsAttention.length) {
+          lines.push(`Needs attention:\n${needsAttention.slice(0, 20).map((file) => `- ${file.name}: ${file.errorMessage || (file.indexStatus === 'pending' ? 'download succeeded; indexing is pending' : file.indexStatus)}`).join('\n')}`);
+        }
+        if (statuses.length >= 500) lines.push('Showing the latest 500 recorded files.');
+        return { success: true, message: lines.join('\n\n'), data: { listed: statuses.length, indexed: indexed.length, downloadFailures: failedDownloads.length, indexFailures: failedIndexes.length, stale: stale.length } };
+      },
+    },
+    {
+      name: 'summarize_course_pdf',
+      description: 'Builds source material from an indexed departmental PDF so you can explain the document in plain, easy-to-assimilate language with filename and page citations.',
+      parameters: {
+        type: 'object',
+        properties: {
+          file_name: { type: 'string', minLength: 2, maxLength: 180, description: 'Name or distinctive title of the indexed course PDF to summarize.' },
+        },
+        required: ['file_name'],
+      },
+      execute: async (args: { file_name?: string }): Promise<ToolResult> => {
+        if (typeof args.file_name !== 'string' || args.file_name.trim().length < 2) {
+          return { success: false, message: 'Please name the course PDF you want summarized.' };
+        }
+        const result = await service.getSummarySource(args.file_name.trim());
+        if (result.kind === 'missing') return { success: false, message: `I couldn't find an indexed course PDF matching "${args.file_name.trim()}".` };
+        if (result.kind === 'ambiguous') return { success: false, message: `Several course PDFs match. Please choose one: ${result.names.join('; ')}` };
+        const source = result.source;
+        const pageLabel = source.pageStart === source.pageEnd ? `page ${source.pageStart}` : `pages ${source.pageStart}-${source.pageEnd}`;
+        const coverage = source.complete
+          ? `The indexed text from all ${source.totalChunks} section(s) is included.`
+          : `This is a representative sample of ${source.selectedChunks} of ${source.totalChunks} indexed sections; mention that coverage is partial.`;
+        return {
+          success: true,
+          message: `Summarize "${source.name}" in plain language for a student. Explain the main ideas, define key terms simply, add a small example only when supported by the source, and finish with a short recap. Keep facts grounded in the provided pages and cite the PDF/page numbers. ${coverage}`,
+          data: `${source.name} (${pageLabel})\n${source.text}`,
+        };
+      },
+    },
+    {
+      name: 'start_course_drill',
+      description: 'Starts one randomized, source-grounded exam-practice question from an indexed course PDF. Ask only one question and do not reveal its answer; use the saved source to grade the student’s next reply.',
+      parameters: {
+        type: 'object',
+        properties: {
+          course_or_pdf: { type: 'string', minLength: 2, maxLength: 180, description: 'Optional course code, topic, or PDF title to focus the random practice question.' },
+        },
+      },
+      execute: async (args: { course_or_pdf?: string }, ctx: ExecutionContext): Promise<ToolResult> => {
+        const focus = typeof args.course_or_pdf === 'string' ? args.course_or_pdf.trim() : '';
+        const source = await service.getRandomStudySource(focus || undefined);
+        if (!source) {
+          if (focus) {
+            const resolved = await service.resolveDocument(focus);
+            if (resolved.kind === 'ambiguous') return { success: false, message: `Several PDFs match that focus: ${resolved.names.join('; ')}` };
+          }
+          return { success: false, message: 'There is no indexed course material for that drill yet. Sync the Drive PDFs first or choose a different course/PDF.' };
+        }
+        await service.setPendingStudyDrill(ctx.chatJid, source);
+        const pages = source.pageStart === source.pageEnd ? `page ${source.pageStart}` : `pages ${source.pageStart}-${source.pageEnd}`;
+        return {
+          success: true,
+          message: `Ask the student exactly one likely exam-style practice question that can be answered from the following source. Do not reveal the answer or invent material outside it. Keep it short, cite "${source.name}" ${pages}, and let the student answer before giving feedback. The source has been saved privately for grading the next reply.`,
+          data: `${source.name} (${pages})\n${source.text}`,
+        };
+      },
+    },
+    {
+      name: 'allow_group_study_checkins',
+      description: 'Owner-only permission to post automatic course quizzes and study reminders in the current WhatsApp group. The group must be specifically approved first.',
+      parameters: { type: 'object', properties: {} },
+      execute: async (_args: unknown, ctx: ExecutionContext): Promise<ToolResult> => {
+        if (!ctx.isGroup || !ctx.chatJid.endsWith('@g.us')) return { success: false, message: 'Run this permission action inside the WhatsApp group you want to approve.' };
+        const isOwner = userProfileManager.isOwner(ctx.senderJid, ctx.senderName) || await userProfileManager.isConfiguredOwnerAlias(ctx.senderJid);
+        if (!isOwner) return { success: false, message: 'Only the bot owner can approve automatic study posts in a group.' };
+        await studyCheckInService.allowGroup(ctx.chatJid, ctx.senderJid);
+        return { success: true, message: 'This group is approved for automatic study quizzes and reminders. They will start after a course discussion matches an indexed PDF. Only approved groups can receive these automatic posts.' };
+      },
+    },
+    {
+      name: 'disable_group_study_checkins',
+      description: 'Owner-only action to revoke permission and stop automatic course quizzes and study reminders in the current WhatsApp group.',
+      parameters: { type: 'object', properties: {} },
+      execute: async (_args: unknown, ctx: ExecutionContext): Promise<ToolResult> => {
+        if (!ctx.isGroup || !ctx.chatJid.endsWith('@g.us')) return { success: false, message: 'Run this permission action inside the WhatsApp group you want to disable.' };
+        const isOwner = userProfileManager.isOwner(ctx.senderJid, ctx.senderName) || await userProfileManager.isConfiguredOwnerAlias(ctx.senderJid);
+        if (!isOwner) return { success: false, message: 'Only the bot owner can revoke automatic study-post permission for a group.' };
+        const disabled = await studyCheckInService.disableGroup(ctx.chatJid);
+        return disabled
+          ? { success: true, message: 'Automatic quizzes and study reminders are disabled for this group. Existing study schedules have been paused.' }
+          : { success: true, message: 'This group did not have automatic study-post permission enabled.' };
+      },
+    },
+    {
+      name: 'pause_study_checkins',
+      description: 'Pauses automatic course quizzes and study reminder check-ins for the current private chat.',
+      parameters: { type: 'object', properties: {} },
+      execute: async (_args: unknown, ctx: ExecutionContext): Promise<ToolResult> => {
+        if (ctx.isGroup || ctx.chatJid.endsWith('@g.us')) return { success: false, message: 'Study check-ins can only be managed in a private chat.' };
+        const paused = await studyCheckInService.pause(ctx.chatJid);
+        return paused
+          ? { success: true, message: 'Automatic study check-ins and surprise quizzes are paused for this chat. Say “resume study check-ins” whenever you want them back.' }
+          : { success: true, message: 'There is no active automatic study-check-in schedule in this chat.' };
+      },
+    },
+    {
+      name: 'resume_study_checkins',
+      description: 'Resumes automatic course quizzes and study reminder check-ins for the current private chat.',
+      parameters: { type: 'object', properties: {} },
+      execute: async (_args: unknown, ctx: ExecutionContext): Promise<ToolResult> => {
+        if (ctx.isGroup || ctx.chatJid.endsWith('@g.us')) return { success: false, message: 'Study check-ins can only be managed in a private chat.' };
+        const resumed = await studyCheckInService.resume(ctx.chatJid);
+        return resumed
+          ? { success: true, message: 'Automatic study check-ins are back on. I’ll send a source-grounded quiz or playful study check-up at a randomized interval of about two hours.' }
+          : { success: true, message: 'There is no recent course-study schedule to resume yet. Discuss an indexed course PDF with me first.' };
+      },
+    },
+    {
       name: 'send_course_pdf',
       description: 'Finds a specific indexed departmental course PDF and sends the original PDF file to the current WhatsApp chat. If the filename matches multiple files, ask which one.',
       parameters: {
@@ -87,7 +220,7 @@ export function createCourseMaterialsPlugin(
         if (!userProfileManager.isOwner(ctx.senderJid, ctx.senderName)) return { success: false, message: 'Only the bot owner can refresh the course-material index.' };
         if (!configured) return { success: false, message: 'Google Drive is not configured. Set the folder ID and either the Apps Script URL/token or mount a service-account JSON secret file.' };
         const summary = await service.syncFromDrive();
-        return { success: true, message: `Course PDF index refreshed: ${summary.indexed} indexed, ${summary.skipped} unchanged, ${summary.removed} removed, ${summary.failures} failed.`, data: summary };
+        return { success: true, message: `Course PDF index refreshed: ${summary.listed} listed, ${summary.downloaded} downloaded now, ${summary.indexed} indexed, ${summary.skipped} unchanged, ${summary.downloadFailures} download failures, ${summary.indexFailures} indexing failures, ${summary.removed} removed.`, data: summary };
       },
     },
   ];

@@ -50,8 +50,17 @@ async function main() {
   const extracted = await extractTextFromPdf(createCompressedPdf('Compressed PDF text extracts correctly.'));
   assert.match(extracted, /Page 1/);
   assert.match(extracted, /Compressed PDF text extracts correctly/);
+  let ocrPage = 0;
+  const scannedPdfText = await extractTextFromPdf(createCompressedPdf(''), {
+    ocrPageExtractor: async (_buffer, pageNumber) => {
+      ocrPage = pageNumber;
+      return 'A scanned page recovered by OCR.';
+    },
+  });
+  assert.equal(ocrPage, 1, 'Sparse scanned pages should use the OCR fallback with the original page number.');
+  assert.match(scannedPdfText, /Page 1[\s\S]*A scanned page recovered by OCR/);
   await assert.rejects(extractTextFromPdf(Buffer.from('not a PDF')), /not a valid PDF/i);
-  console.log('✅ PDF reader extracts compressed text and rejects invalid files.');
+  console.log('✅ PDF reader extracts text, OCRs sparse pages, and rejects invalid files.');
 }
 
 main().catch((err) => {

@@ -172,8 +172,30 @@ export class PluginRegistry {
     const text = (userMessage || '').toLowerCase();
     const selected = new Set<string>();
 
-    // Departmental course questions use the private, indexed Google Drive corpus.
-    if (shouldSearchCourseMaterials(userMessage)) selected.add('search_course_materials');
+    // Use dedicated course actions for simple summaries, drills, and Drive sync status.
+    const summaryIntent = /\b(?:summari[sz]e|summary|simple terms|plain language|break down)\b/.test(text)
+      && /\b(?:course|lecture|notes?|handout|material|departmental|[a-z]{2,6}\s?\d{2,4})\b/.test(text);
+    const drillIntent = /\b(?:quiz me|test me|drill me|practice question|exam question|revision question|random(?:ly)? (?:quiz|test|drill)|ask me a question|next question|another practice question)\b/.test(text);
+    const pauseStudyCheckInsIntent = /\b(?:pause|stop|disable|turn off|switch off|no more)\b/.test(text)
+      && /\b(?:automatic|auto|surprise)?\s*(?:study check[- ]?ins?|study reminders?|study quizzes|surprise quizzes|automatic quizzes)\b/.test(text);
+    const resumeStudyCheckInsIntent = /\b(?:resume|restart|enable|turn on|switch on|start)\b/.test(text)
+      && /\b(?:automatic|auto|surprise)?\s*(?:study check[- ]?ins?|study reminders?|study quizzes|surprise quizzes|automatic quizzes)\b/.test(text);
+    const allowGroupStudyCheckInsIntent = /\b(?:allow|approve|authorize|permit|enable)\b/.test(text)
+      && /\b(?:group|groups)\b/.test(text)
+      && /\b(?:automatic|auto|study|quiz|reminder)\b/.test(text);
+    const disableGroupStudyCheckInsIntent = /\b(?:revoke|disable|stop|turn off|remove)\b/.test(text)
+      && /\b(?:group|groups)\b/.test(text)
+      && /\b(?:automatic|auto|study|quiz|reminder|permission)\b/.test(text);
+    const syncStatusIntent = /\b(?:status|downloaded|indexed|sync results?|what worked|what failed)\b/.test(text)
+      && /\b(?:course pdfs?|course materials?|drive|lecture notes?|handouts?)\b/.test(text);
+    if (allowGroupStudyCheckInsIntent || disableGroupStudyCheckInsIntent) {
+      if (isGroup !== false) selected.add(allowGroupStudyCheckInsIntent ? 'allow_group_study_checkins' : 'disable_group_study_checkins');
+    } else if (pauseStudyCheckInsIntent) selected.add('pause_study_checkins');
+    else if (resumeStudyCheckInsIntent) selected.add('resume_study_checkins');
+    else if (drillIntent) selected.add('start_course_drill');
+    else if (summaryIntent) selected.add('summarize_course_pdf');
+    else if (syncStatusIntent) selected.add('course_pdf_sync_status');
+    else if (shouldSearchCourseMaterials(userMessage)) selected.add('search_course_materials');
     if (/\b(?:list|show|what|which|available)\b/.test(text) && /\b(?:course pdfs?|course materials?|lecture notes?|handouts?)\b/.test(text)) {
       selected.add('list_course_pdfs');
     }
@@ -287,7 +309,8 @@ export class PluginRegistry {
     }
 
     // 6. Reminders and scheduled broadcasts
-    if (text.includes('remind') || text.includes('alarm') || text.includes('timer')) {
+    if (!(allowGroupStudyCheckInsIntent || disableGroupStudyCheckInsIntent || pauseStudyCheckInsIntent || resumeStudyCheckInsIntent) &&
+        (text.includes('remind') || text.includes('alarm') || text.includes('timer'))) {
       selected.add('set_reminder');
     }
     if (text.includes('schedule') && /\b(?:daily|broadcast|morning|quote|verse|motivation)\b/.test(text)) {

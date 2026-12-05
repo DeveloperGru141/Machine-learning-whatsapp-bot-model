@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 async function main() {
   const [
     { initDatabase, db, upsertKnownGroup, findKnownGroup, reserveOutboundContent, markOutboundContentSent },
-    { normalizeSearchSourceUrl, parseDuckDuckGoResults, webSearchPlugin },
+    { normalizeSearchSourceUrl, parseFirecrawlSearchResults, webSearchPlugin },
     { stickerEngine },
     { stickerPlugin },
     { pluginRegistry },
@@ -39,16 +39,11 @@ async function main() {
   assert.equal(normalizeSearchSourceUrl('https://duckduckgo.com/l/?uddg='), undefined);
   assert.equal(normalizeSearchSourceUrl('https://user:pass@publisher.example/story'), undefined);
 
-  const results = parseDuckDuckGoResults(`
-    <div class="result">
-      <a class="result__a" href="/l/?uddg=https%3A%2F%2Falpha.example%2Fone">Alpha publisher story</a>
-      <a class="result__snippet">Alpha snippet belongs only to the first publisher result.</a>
-    </div>
-    <div class="result">
-      <a class="result__a" href="https://beta.example/two">Beta publisher story</a>
-      <a class="result__snippet">Beta snippet belongs only to the second publisher result.</a>
-    </div>
-  `);
+  const results = parseFirecrawlSearchResults({ data: { web: [
+    { title: 'Alpha publisher story', url: 'https://alpha.example/one', description: 'Alpha snippet belongs only to the first publisher result.' },
+    { title: 'Beta publisher story', url: 'https://beta.example/two', description: 'Beta snippet belongs only to the second publisher result.' },
+    { title: 'Relative link must be excluded', url: '/relative/path', description: 'This has no direct absolute URL and should be dropped.' },
+  ] } });
   assert.deepEqual(results.map((row) => row.url), ['https://alpha.example/one', 'https://beta.example/two']);
   assert.match(results[0].snippet, /^Alpha snippet/);
   assert.match(results[1].snippet, /^Beta snippet/);

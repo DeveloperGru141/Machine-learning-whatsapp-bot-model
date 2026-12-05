@@ -36,7 +36,7 @@ const envSchema = z.object({
   HUGGINGFACE_API_KEY: z.string().optional(),
   HUGGINGFACE_MODEL: z.string().default('black-forest-labs/FLUX.1-schnell'),
   HUGGINGFACE_PROVIDER: z.string().default('auto'),
-  BRAVE_SEARCH_API_KEY: z.string().optional(),
+  FIRECRAWL_API_KEY: z.string().optional(),
   PAIRING_METHOD: z.enum(['code', 'qr']).default('qr'),
   PAIRING_PHONE_NUMBER: z.string().default(''),
   SESSIONS_DIR: z.string().default('./sessions'),
@@ -131,7 +131,7 @@ export const config = {
     provider: process.env.HUGGINGFACE_PROVIDER || 'auto',
   },
   webSearch: {
-    braveApiKey: process.env.BRAVE_SEARCH_API_KEY || '',
+    firecrawlApiKey: process.env.FIRECRAWL_API_KEY || '',
   },
   elevenlabs: {
     apiKey: process.env.ELEVENLABS_API_KEY || '',

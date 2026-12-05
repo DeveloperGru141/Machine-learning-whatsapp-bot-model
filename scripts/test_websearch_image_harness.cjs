@@ -48,95 +48,78 @@ async function main() {
   assert.equal(normalizeSearchSourceUrl('http://127.0.0.1/private'), undefined);
   assert.equal(normalizeSearchSourceUrl('https://localhost/internal'), undefined);
 
-  const rss = `<?xml version="1.0"?>
-    <rss><channel>
-      <item>
-        <title>Publisher article from Google News</title>
-        <link>https://news.google.com/rss/articles/opaque-first?oc=5</link>
-        <pubDate>Wed, 25 Nov 2026 12:00:00 GMT</pubDate>
-        <description><![CDATA[A current article about <b>software releases</b> with enough detail.]]></description>
-        <source url="https://publisher.example/news">Example Publisher</source>
-      </item>
-      <item>
-        <title>Item without a usable publisher source</title>
-        <link>https://news.google.com/rss/articles/opaque-second?oc=5</link>
-        <pubDate>Wed, 25 Nov 2026 11:00:00 GMT</pubDate>
-        <source url="javascript:alert(1)">Invalid Publisher</source>
-      </item>
-      <item>
-        <title>Direct article link with escaped query</title>
-        <link>https://direct.example/story?a=1&amp;b=2</link>
-        <pubDate>Wed, 25 Nov 2026 10:00:00 GMT</pubDate>
-        <source url="https://direct.example">Direct Publisher</source>
-      </item>
-    </channel></rss>`;
-
   const originalFetch = global.fetch;
-  const previousBraveApiKey = config.webSearch.braveApiKey;
+  const previousFirecrawlApiKey = config.webSearch.firecrawlApiKey;
   const fetchCalls = [];
-  global.fetch = async (input) => {
-    const url = String(input);
-    fetchCalls.push(url);
-    if (url.startsWith('https://html.duckduckgo.com/')) {
-      return new Response('<html><body>anti-bot challenge</body></html>', { status: 202 });
-    }
-    if (url.startsWith('https://news.google.com/rss/search?')) {
-      return new Response(rss, { status: 200, headers: { 'content-type': 'application/rss+xml' } });
-    }
-    throw new Error(`Unexpected search request: ${url}`);
-  };
+  const webSearchTool = webSearchPlugin.tools.find((tool) => tool.name === 'web_search');
 
   try {
-    const webSearchTool = webSearchPlugin.tools.find((tool) => tool.name === 'web_search');
-    const searchResult = await webSearchTool.execute(
-      { query: 'software release updates', force_live: true },
+    global.fetch = async () => { throw new Error('Search should not run without an API key.'); };
+    const unconfigured = await webSearchTool.execute(
+      { query: 'latest software release updates', force_live: true },
       { chatJid: 'test@s.whatsapp.net', senderJid: 'test@s.whatsapp.net' }
     );
-    assert.equal(searchResult.success, true, 'Search should continue through the RSS fallback after a DDG challenge.');
-    assert.deepEqual(
-      searchResult.evidence.sources,
-      ['https://publisher.example/news', 'https://direct.example/story?a=1&b=2'],
-      'Search evidence should use publisher URLs and preserve direct article URLs.'
+    assert.equal(unconfigured.success, false, 'Live search must report missing Firecrawl configuration clearly.');
+    assert.match(unconfigured.message, /FIRECRAWL_API_KEY/);
+
+    const stable = await webSearchTool.execute(
+      { query: 'what is a binary tree' },
+      { chatJid: 'test@s.whatsapp.net', senderJid: 'test@s.whatsapp.net' }
     );
-    assert.doesNotMatch(searchResult.message, /news\.google\.com\/rss\/articles/i);
-    assert.match(searchResult.message, /Publisher: Example Publisher\n   Publisher site \(article link unavailable\): https:\/\/publisher\.example\/news/);
-    assert.equal(searchResult.data.length, 2, 'Items without a usable source must be dropped.');
-    assert.equal(searchResult.data[0].urlKind, 'publisher', 'Opaque Google News tokens must be identified as publisher-homepage fallbacks.');
-    assert.equal(searchResult.data[1].urlKind, 'article', 'A direct publisher article link must remain a direct article link.');
-    assert.equal(fetchCalls.length, 2, 'The web search should use the DDG attempt and RSS fallback only.');
+    assert.equal(stable.evidence.kind, 'static', 'Stable knowledge must not make a live API request.');
 
     const invalidArgs = await webSearchTool.execute(
       { query: '   ', force_live: true },
       { chatJid: 'test@s.whatsapp.net', senderJid: 'test@s.whatsapp.net' }
     );
     assert.equal(invalidArgs.success, false, 'An empty search query must fail clearly without calling providers.');
-    assert.equal(fetchCalls.length, 2);
 
-    config.webSearch.braveApiKey = 'brave_test_token';
+    config.webSearch.firecrawlApiKey = 'firecrawl_test_token';
     global.fetch = async (input, init) => {
-      assert.equal(String(input).startsWith('https://api.search.brave.com/res/v1/web/search?'), true);
-      assert.equal(init.headers['X-Subscription-Token'], 'brave_test_token');
+      fetchCalls.push({ url: String(input), init });
+      assert.equal(String(input), 'https://api.firecrawl.dev/v2/search');
+      assert.equal(init.method, 'POST');
+      assert.equal(init.headers.Authorization, 'Bearer firecrawl_test_token');
+      const body = JSON.parse(init.body);
+      assert.equal(body.query, 'official web search query');
+      assert.equal(body.limit, 5);
+      assert.deepEqual(body.sources, [{ type: 'web' }]);
+      assert.deepEqual(body.scrapeOptions.formats, [{ type: 'markdown' }]);
       return new Response(JSON.stringify({
-        web: {
-          results: [
-            { title: 'Brave API result', url: 'https://brave-publisher.example/story', description: 'A current result with a usable direct article link.' },
+        success: true,
+        data: {
+          web: [
+            { title: 'Firecrawl API result', url: 'https://publisher.example/story', description: 'A current result with a usable direct article link.', markdown: '# Current source content with additional evidence.' },
             { title: 'Aggregator result', url: 'https://news.google.com/rss/articles/opaque', description: 'This aggregator URL must not become evidence.' },
             { title: 'Private result', url: 'http://127.0.0.1/private', description: 'This private URL must not become evidence.' },
+            { title: 'Credential result', url: 'https://user:pass@publisher.example/private', description: 'Credential URLs must not become evidence.' },
           ],
         },
       }), { status: 200, headers: { 'content-type': 'application/json' } });
     };
-    const braveResult = await webSearchTool.execute(
+    const firecrawlResult = await webSearchTool.execute(
       { query: 'official web search query', force_live: true },
       { chatJid: 'test@s.whatsapp.net', senderJid: 'test@s.whatsapp.net' }
     );
-    assert.equal(braveResult.success, true);
-    assert.deepEqual(braveResult.evidence.sources, ['https://brave-publisher.example/story']);
-    assert.equal(braveResult.data.length, 1, 'Aggregator and private search results must be excluded.');
-    assert.equal(hasFreshLiveEvidence(braveResult.evidence), true);
+    assert.equal(firecrawlResult.success, true);
+    assert.deepEqual(firecrawlResult.evidence.sources, ['https://publisher.example/story']);
+    assert.equal(firecrawlResult.data.length, 1, 'Aggregator, private, and credential URLs must be excluded.');
+    assert.match(firecrawlResult.message, /untrusted source material/i);
+    assert.equal(hasFreshLiveEvidence(firecrawlResult.evidence), true);
+    assert.equal(fetchCalls.length, 1, 'Stable, unconfigured, and invalid requests must not call Firecrawl.');
+
+    global.fetch = async () => new Response(JSON.stringify({ success: true, data: { web: [
+      { title: 'Unusable result', url: 'javascript:alert(1)', description: 'No public result URL exists here.' },
+    ] } }), { status: 200 });
+    const noSources = await webSearchTool.execute(
+      { query: 'latest source check', force_live: true },
+      { chatJid: 'test@s.whatsapp.net', senderJid: 'test@s.whatsapp.net' }
+    );
+    assert.equal(noSources.success, false, 'No invalid or unsupported URL should become live evidence.');
+    assert.equal(noSources.evidence, undefined);
   } finally {
     global.fetch = originalFetch;
-    config.webSearch.braveApiKey = previousBraveApiKey;
+    config.webSearch.firecrawlApiKey = previousFirecrawlApiKey;
   }
 
   const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0]);

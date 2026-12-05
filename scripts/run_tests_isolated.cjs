@@ -14,6 +14,7 @@ const scripts = [
   'scripts/test_websearch_image_harness.cjs',
   'scripts/test_document_reader.cjs',
   'scripts/test_course_materials.cjs',
+  'scripts/test_study_checkins.cjs',
   'scripts/test_pdf_creation.cjs',
   'scripts/test_tool_integrity.cjs',
   'scripts/test_all_harness_tools.cjs',

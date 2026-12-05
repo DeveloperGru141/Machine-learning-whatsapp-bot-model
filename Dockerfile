@@ -7,6 +7,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     fonts-dejavu-core \
     ffmpeg \
     poppler-utils \
+    tesseract-ocr \
+    tesseract-ocr-eng \
     ca-certificates \
     curl \
     && apt-get clean \

@@ -128,7 +128,7 @@ async function testAppsScriptDriveAdapter() {
 }
 
 async function main() {
-  const [{ initDatabase, db }, { CourseMaterialService }, { createCourseMaterialsPlugin }, { GoogleDriveAdapter, GOOGLE_PDF_MIME }, { pluginRegistry }, { isStudyBuddyRequest, shouldSearchCourseMaterials }, { appendStudyReminder }, { planVoiceNoteReply, prepareVoiceNoteReply }, { styleAdapter }] = await Promise.all([
+  const [{ initDatabase, db }, { CourseMaterialService, isLikelyCourseDrillAnswer }, { createCourseMaterialsPlugin }, { GoogleDriveAdapter, GOOGLE_PDF_MIME }, { pluginRegistry }, { isStudyBuddyRequest, shouldSearchCourseMaterials }, { appendStudyReminder }, { planVoiceNoteReply, prepareVoiceNoteReply }, { styleAdapter }] = await Promise.all([
     import('../dist/memory/db.js'),
     import('../dist/plugins/course-materials/course-material-service.js'),
     import('../dist/plugins/course-materials/course-materials-plugin.js'),
@@ -142,6 +142,8 @@ async function main() {
   await initDatabase();
   await testGoogleDriveAdapter();
   await testAppsScriptDriveAdapter();
+  const { documentReaderPlugin } = await import('../dist/plugins/document-reader/document-plugin.js');
+  await pluginRegistry.registerPlugin(documentReaderPlugin);
 
   const suffix = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const fileA = { id: `course_a_${suffix}`, name: `CSC 301 Algorithms ${suffix}.pdf`, mimeType: GOOGLE_PDF_MIME, modifiedTime: '2026-12-01T10:00:00Z', md5Checksum: 'a1' };
@@ -149,11 +151,13 @@ async function main() {
   let driveFiles = [fileA, fileB];
   let downloadCalls = 0;
   let extractionMode = 'normal';
+  let failDownloadId = null;
   const fakeDrive = {
     isConfigured: () => true,
     listCoursePdfs: async () => driveFiles,
     downloadPdf: async (file) => {
       downloadCalls++;
+      if (file.id === failDownloadId) throw new Error('simulated Drive download failure');
       return Buffer.from(file.id === fileA.id ? 'algorithms-v1' : file.id === fileB.id ? 'databases-v1' : 'unexpected');
     },
   };
@@ -163,10 +167,16 @@ async function main() {
     if (buffer.toString() === 'algorithms-v2') return '[Page 1]\nThe revised lecture defines binary search as a divide and conquer algorithm for sorted arrays.';
     return '[Page 5]\nDatabase normalization organizes relational data to reduce duplication and update anomalies. First normal form requires atomic values.';
   };
-  const service = new CourseMaterialService(fakeDrive, extract);
+  const service = new CourseMaterialService(fakeDrive, extract, () => 0);
   const initial = await service.syncFromDrive();
   assert.equal(initial.listed, 2);
+  assert.equal(initial.downloaded, 2);
   assert.equal(initial.indexed, 2);
+  assert.equal(initial.downloadFailures, 0);
+  const initialStatuses = await service.getSyncFileStatuses();
+  assert.equal(initialStatuses.length, 2);
+  assert(initialStatuses.every((status) => status.downloadStatus === 'downloaded' && status.indexStatus === 'indexed'),
+    'Successfully downloaded and indexed PDFs should be visible in persistent sync status.');
   const binaryResults = await service.search('Explain binary search and why the search interval halves', 4);
   assert(binaryResults.length > 0);
   assert.equal(binaryResults[0].fileId, fileA.id);
@@ -177,6 +187,18 @@ async function main() {
     'Unrelated queries must not return a weak semantic/hash collision as evidence.');
   assert.equal((await service.resolveDocument(fileA.name)).kind, 'found');
   assert.equal((await service.resolveDocument('CSC')).kind, 'ambiguous');
+  const summarySource = await service.getSummarySource(fileA.name);
+  assert.equal(summarySource.kind, 'found');
+  assert.equal(summarySource.source.complete, true);
+  assert.match(summarySource.source.text, /binary search repeatedly halves/i);
+  assert.match(summarySource.source.text, /Page 2/);
+  const randomStudySource = await service.getRandomStudySource();
+  assert.equal(randomStudySource.name, fileA.name, 'The injected random source should make drill selection testable and repeatable.');
+  await service.setPendingStudyDrill(`drill-test-${suffix}`, randomStudySource);
+  assert.equal((await service.getPendingStudyDrill(`drill-test-${suffix}`)).fileName, fileA.name);
+  assert.equal(await service.getPendingStudyDrill(`drill-test-${suffix}`, Date.now() + 25 * 60 * 60 * 1000), null,
+    'A pending drill must expire instead of being applied to unrelated future messages.');
+  await service.clearPendingStudyDrill(`drill-test-${suffix}`);
 
   const unchanged = await service.syncFromDrive();
   assert.equal(unchanged.skipped, 2);
@@ -185,10 +207,17 @@ async function main() {
   const previousFile = fileA;
   fileA.md5Checksum = 'a2';
   fileA.modifiedTime = '2026-12-02T10:00:00Z';
-  fakeDrive.downloadPdf = async (file) => Buffer.from(file.id === fileA.id ? 'algorithms-v2' : 'databases-v1');
+  fakeDrive.downloadPdf = async (file) => {
+    if (file.id === failDownloadId) throw new Error('simulated Drive download failure');
+    return Buffer.from(file.id === fileA.id ? 'algorithms-v2' : 'databases-v1');
+  };
   extractionMode = 'throw';
   const failedUpdate = await service.syncFromDrive();
   assert.equal(failedUpdate.failures, 1);
+  assert.equal(failedUpdate.downloaded, 1, 'Only the changed PDF should be downloaded during a partial re-index.');
+  assert.equal(failedUpdate.indexFailures, 1);
+  assert.equal((await service.getSyncFileStatuses()).find((status) => status.fileId === fileA.id).indexStatus, 'stale',
+    'An indexing failure should preserve and label the last known good indexed version as stale.');
   assert((await service.search('binary search repeatedly halves a sorted interval')).length > 0,
     'A failed re-index must retain the last known good content.');
   extractionMode = 'normal';
@@ -205,6 +234,14 @@ async function main() {
   driveFiles = [previousFile, fileB];
   await service.syncFromDrive();
 
+  fileB.md5Checksum = 'b2';
+  failDownloadId = fileB.id;
+  const failedDownload = await service.syncFromDrive();
+  assert.equal(failedDownload.downloadFailures, 1);
+  assert.equal((await service.getSyncFileStatuses()).find((status) => status.fileId === fileB.id).downloadStatus, 'failed');
+  failDownloadId = null;
+  await service.syncFromDrive();
+
   // Tool wiring, routing, ambiguity handling, WhatsApp delivery acknowledgment, and owner sync.
   const pluginDrive = { ...fakeDrive, isConfigured: () => false };
   const plugin = createCourseMaterialsPlugin(service, pluginDrive, 360);
@@ -214,11 +251,35 @@ async function main() {
   assert((await namesFor('Send me the CSC 301 Algorithms PDF')).includes('send_course_pdf'));
   assert((await namesFor('Which course PDFs are available?')).includes('list_course_pdfs'));
   assert((await namesFor('Sync the course materials from Drive')).includes('sync_course_materials'));
+  assert((await namesFor('Summarize the CSC 301 Algorithms PDF in simple terms')).includes('summarize_course_pdf'));
+  const attachedPdfTools = await namesFor('Summarize this PDF in simple terms');
+  assert(attachedPdfTools.includes('read_document'));
+  assert(!attachedPdfTools.includes('summarize_course_pdf'), 'An attached generic PDF should use the document reader, not look up a Drive course file.');
+  assert((await namesFor('Quiz me with a random CSC 301 exam question')).includes('start_course_drill'));
+  assert((await namesFor('Show the Drive course PDF sync status and downloaded files')).includes('course_pdf_sync_status'));
   const ownerContext = { senderJid: '2348108574293@s.whatsapp.net', senderName: 'Ademola', chatJid: `course-test-${suffix}@s.whatsapp.net`, isGroup: false, sock: { sendMessage: async () => ({ key: { id: 'ack-pdf' } }) } };
   const searchTool = plugin.tools.find((tool) => tool.name === 'search_course_materials');
   const searchResult = await searchTool.execute({ query: 'what does binary search do' }, ownerContext);
   assert.equal(searchResult.success, true);
   assert.match(searchResult.message, /page 1/i);
+  const summaryTool = plugin.tools.find((tool) => tool.name === 'summarize_course_pdf');
+  const summaryResult = await summaryTool.execute({ file_name: fileA.name }, ownerContext);
+  assert.equal(summaryResult.success, true);
+  assert.match(summaryResult.message, /plain language/i);
+  assert.match(summaryResult.data, /Page 1/);
+  const drillTool = plugin.tools.find((tool) => tool.name === 'start_course_drill');
+  const drillResult = await drillTool.execute({ course_or_pdf: fileA.name }, ownerContext);
+  assert.equal(drillResult.success, true);
+  assert.match(drillResult.message, /exactly one likely exam-style practice question/i);
+  assert.match(drillResult.data, /binary search/i);
+  assert.equal((await service.getPendingStudyDrill(ownerContext.chatJid)).fileName, fileA.name);
+  assert.equal(isLikelyCourseDrillAnswer('It divides the sorted search interval in half.'), true);
+  assert.equal(isLikelyCourseDrillAnswer('What is the next topic?'), false);
+  const statusTool = plugin.tools.find((tool) => tool.name === 'course_pdf_sync_status');
+  const statusResult = await statusTool.execute({}, ownerContext);
+  assert.equal(statusResult.success, true);
+  assert.match(statusResult.message, /Searchable PDFs/);
+  await service.clearPendingStudyDrill(ownerContext.chatJid);
   const sendTool = plugin.tools.find((tool) => tool.name === 'send_course_pdf');
   const sendResult = await sendTool.execute({ file_name: fileB.name }, ownerContext);
   assert.equal(sendResult.success, true);
@@ -288,6 +349,9 @@ async function main() {
   await db.prepare('DELETE FROM dialogue_exemplars WHERE chat_jid = ?').run(`academic-test-${suffix}`);
   await db.prepare('DELETE FROM course_document_chunks WHERE drive_file_id LIKE ?').run(`course_%_${suffix}`);
   await db.prepare('DELETE FROM course_documents WHERE drive_file_id LIKE ?').run(`course_%_${suffix}`);
+  await db.prepare('DELETE FROM course_sync_file_status WHERE drive_file_id LIKE ?').run(`course_%_${suffix}`);
+  await db.prepare('DELETE FROM course_study_drill_sessions WHERE chat_jid LIKE ?').run(`course-test-${suffix}%`);
+  await pluginRegistry.unregisterPlugin('DocumentReader');
   await pluginRegistry.unregisterPlugin('CourseMaterials');
   console.log('✅ Course materials: Google Drive and Apps Script adapters, nested listing, grounded indexing, PDF delivery, owner sync, reminders, academic style, and direct voice-note replies verified.');
 }
