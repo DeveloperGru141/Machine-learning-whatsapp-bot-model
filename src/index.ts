@@ -19,6 +19,7 @@ import { videoDownloaderPlugin } from './plugins/video-downloader/video-plugin.j
 import { groupAdminPlugin } from './plugins/group-admin/admin-plugin.js';
 import { documentReaderPlugin } from './plugins/document-reader/document-plugin.js';
 import { pdfCreationPlugin } from './plugins/pdf/pdf-plugin.js';
+import { courseMaterialsPlugin } from './plugins/course-materials/course-materials-plugin.js';
 import { schedulerPlugin } from './plugins/scheduler/scheduler-plugin.js';
 import { linkSummarizerPlugin } from './plugins/link-summarizer/link-plugin.js';
 import { conversationExportPlugin } from './plugins/export/export-plugin.js';
@@ -777,6 +778,7 @@ async function bootstrap() {
   await pluginRegistry.registerPlugin(groupAdminPlugin);
   await pluginRegistry.registerPlugin(documentReaderPlugin);
   await pluginRegistry.registerPlugin(pdfCreationPlugin);
+  await pluginRegistry.registerPlugin(courseMaterialsPlugin);
   await pluginRegistry.registerPlugin(schedulerPlugin);
   await pluginRegistry.registerPlugin(linkSummarizerPlugin);
   await pluginRegistry.registerPlugin(conversationExportPlugin);

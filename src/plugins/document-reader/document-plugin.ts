@@ -11,18 +11,27 @@ const PDF_PROCESS_TIMEOUT_MS = 20_000;
 const MAX_DOCX_XML_BYTES = 8 * 1024 * 1024;
 const MAX_DOCUMENT_TEXT_CHARS = 10_000;
 
+export interface PdfExtractionLimits {
+  maxPages?: number;
+  maxOutputBytes?: number;
+  timeoutMs?: number;
+}
+
 /** Extracts real page text with Poppler, bounded by page, output, and runtime limits. */
-export async function extractTextFromPdf(buffer: Buffer): Promise<string> {
+export async function extractTextFromPdf(buffer: Buffer, limits: PdfExtractionLimits = {}): Promise<string> {
   const header = buffer.subarray(0, Math.min(buffer.length, 1024)).toString('latin1');
   if (!header.includes('%PDF-')) {
     throw new Error('The attached file is not a valid PDF.');
   }
+  const maxPages = Number.isInteger(limits.maxPages) ? Math.min(Math.max(1, limits.maxPages!), 500) : MAX_PDF_PAGES;
+  const maxOutputBytes = Number.isInteger(limits.maxOutputBytes) ? Math.min(Math.max(1024, limits.maxOutputBytes!), 8 * 1024 * 1024) : MAX_PDF_OUTPUT_BYTES;
+  const timeoutMs = Number.isInteger(limits.timeoutMs) ? Math.min(Math.max(1000, limits.timeoutMs!), 60_000) : PDF_PROCESS_TIMEOUT_MS;
 
   const extraction = await new Promise<{ output: Buffer; outputLimitReached: boolean }>((resolve, reject) => {
     const runUnprivileged = typeof process.getuid === 'function' && process.getuid() === 0;
     const child = spawn(
       'pdftotext',
-      ['-layout', '-enc', 'UTF-8', '-f', '1', '-l', String(MAX_PDF_PAGES), '-', '-'],
+      ['-layout', '-enc', 'UTF-8', '-f', '1', '-l', String(maxPages), '-', '-'],
       {
         stdio: ['pipe', 'pipe', 'ignore'],
         windowsHide: true,
@@ -45,11 +54,11 @@ export async function extractTextFromPdf(buffer: Buffer): Promise<string> {
     const timer = setTimeout(() => {
       timedOut = true;
       child.kill('SIGKILL');
-    }, PDF_PROCESS_TIMEOUT_MS);
+    }, timeoutMs);
     timer.unref?.();
 
     child.stdout.on('data', (chunk: Buffer) => {
-      const remaining = MAX_PDF_OUTPUT_BYTES - outputBytes;
+      const remaining = maxOutputBytes - outputBytes;
       if (remaining > 0) {
         const boundedChunk = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
         chunks.push(boundedChunk);
@@ -92,7 +101,7 @@ export async function extractTextFromPdf(buffer: Buffer): Promise<string> {
     .map((page) => `[Page ${page.page}]\n${page.text}`);
   const text = pages.join('\n\n').replace(/\n{3,}/g, '\n\n').trim();
   const pageCount = extracted.split('\f').length - (extracted.endsWith('\f') ? 1 : 0);
-  const reachedPageLimit = pageCount >= MAX_PDF_PAGES;
+  const reachedPageLimit = pageCount >= maxPages;
   return extraction.outputLimitReached || reachedPageLimit
     ? `${text}\n\n[PDF extraction was limited by the configured page or output cap.]`.trim()
     : text;

@@ -7,6 +7,7 @@ import { contactService } from '../memory/contact-service.js';
 import { memoryService } from '../memory/memory-service.js';
 import { ragEngine } from './rag-engine.js';
 import { isConversationRecallRequest } from '../agent/query-intent.js';
+import { courseMaterialService } from '../plugins/course-materials/course-material-service.js';
 
 export interface ManagedContextResult {
   messages: any[];
@@ -104,6 +105,15 @@ export class ContextManager {
       }
     } catch (ragErr: any) {
       console.warn('[ContextManager] RAG retrieval error:', ragErr?.message || ragErr);
+    }
+
+    // Course PDFs are retrieved directly from the persisted index for academic
+    // questions, so students can receive sourced answers without having to name a tool.
+    try {
+      const courseContext = await courseMaterialService.getRelevantContext(currentPrompt, 3);
+      if (courseContext) systemPromptText += `\n\n${courseContext}\n`;
+    } catch (courseErr: any) {
+      console.warn('[ContextManager] Course-material retrieval failed:', courseErr?.message || courseErr);
     }
 
     const systemPromptMessage = { role: 'system', content: systemPromptText };

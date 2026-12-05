@@ -76,6 +76,13 @@ async function testHarnessContinuations() {
     assert(calls[1].messages.some((message) => message.role === 'assistant' && message.content === 'The first part of the answer'), 'Continuation must include the partial answer');
 
     calls.length = 0;
+    llmClient.chatCompletion = async () => response('Binary search repeatedly halves a sorted search interval.');
+    await harness.handleMessage('Explain binary search', context);
+    const studyReply = replies.pop();
+    assert.match(studyReply, /📚 Study nudge:/, 'Every study answer path must append one reminder.');
+    assert.strictEqual((studyReply.match(/Study nudge:/g) || []).length, 1, 'Study answers must not receive duplicate reminders.');
+
+    calls.length = 0;
     pluginRegistry.getRelevantToolDefinitions = async () => [{ function: { name: 'simulated_tool', parameters: { type: 'object', properties: {} } } }];
     const toolResponses = [
       response(null, 'tool_calls', [{ id: 'call-1', type: 'function', function: { name: 'simulated_tool', arguments: '{}' } }]),

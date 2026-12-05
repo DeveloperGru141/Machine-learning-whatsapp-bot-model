@@ -1,0 +1,8 @@
+{
+  "timeZone": "Africa/Lagos",
+  "exceptionLogging": "STACKDRIVER",
+  "runtimeVersion": "V8",
+  "oauthScopes": [
+    "https://www.googleapis.com/auth/drive.readonly"
+  ]
+}

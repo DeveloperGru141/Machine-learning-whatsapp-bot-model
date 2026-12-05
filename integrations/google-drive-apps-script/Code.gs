@@ -1,0 +1,157 @@
+const COURSE_FOLDER_ID = 'REPLACE_WITH_THE_DEPARTMENT_COURSE_FOLDER_ID';
+const DRIVE_PDF_MIME = 'application/pdf';
+const DRIVE_DOC_MIME = 'application/vnd.google-apps.document';
+const DRIVE_FOLDER_MIME = 'application/vnd.google-apps.folder';
+const MAX_FILES = 500;
+const MAX_FOLDERS = 500;
+const MAX_SCANNED_ITEMS = 5000;
+const MAX_PDF_BYTES = 10 * 1024 * 1024;
+
+/** Run once from the Apps Script editor after replacing COURSE_FOLDER_ID. */
+function setupCourseDriveBridge() {
+  if (!/^[A-Za-z0-9_-]{5,200}$/.test(COURSE_FOLDER_ID) || COURSE_FOLDER_ID.startsWith('REPLACE_')) {
+    throw new Error('Replace COURSE_FOLDER_ID with the department folder ID before setup.');
+  }
+  const folder = DriveApp.getFolderById(COURSE_FOLDER_ID);
+  folder.getName(); // Validate that the signed-in account can read this folder.
+
+  const token = Array.from({ length: 4 }, () => Utilities.getUuid().replace(/-/g, '')).join('');
+  PropertiesService.getScriptProperties().setProperties({
+    COURSE_DRIVE_FOLDER_ID: COURSE_FOLDER_ID,
+    COURSE_DRIVE_BRIDGE_TOKEN: token,
+  }, true);
+  console.log('Copy this generated value into Render as GOOGLE_DRIVE_APPS_SCRIPT_TOKEN: ' + token);
+  console.log('Do not share the token or put it in this script source.');
+}
+
+function doGet() {
+  return jsonOutput({ ok: false, error: 'post_required' });
+}
+
+function doPost(event) {
+  try {
+    const raw = event && event.postData && event.postData.contents;
+    if (typeof raw !== 'string' || raw.length > 2048) return jsonOutput({ ok: false, error: 'invalid_request' });
+    const request = JSON.parse(raw);
+    const properties = PropertiesService.getScriptProperties();
+    const expectedToken = properties.getProperty('COURSE_DRIVE_BRIDGE_TOKEN') || '';
+    const folderId = properties.getProperty('COURSE_DRIVE_FOLDER_ID') || '';
+    if (!expectedToken || !constantTimeEqual(String(request.token || ''), expectedToken)) {
+      return jsonOutput({ ok: false, error: 'unauthorized' });
+    }
+    if (!folderId || request.folderId !== folderId) return jsonOutput({ ok: false, error: 'invalid_folder' });
+
+    if (request.action === 'list') return jsonOutput({ ok: true, ...listCourseFiles(folderId) });
+    if (request.action === 'download') {
+      if (typeof request.fileId !== 'string' || !/^[A-Za-z0-9_-]{5,200}$/.test(request.fileId)) {
+        return jsonOutput({ ok: false, error: 'invalid_file' });
+      }
+      return jsonOutput({ ok: true, ...downloadCoursePdf(folderId, request.fileId) });
+    }
+    return jsonOutput({ ok: false, error: 'unsupported_action' });
+  } catch (error) {
+    console.error('Course Drive bridge request failed: ' + String(error && error.message || 'unknown error'));
+    return jsonOutput({ ok: false, error: 'request_failed' });
+  }
+}
+
+function listCourseFiles(rootFolderId) {
+  const pending = [rootFolderId];
+  const visited = {};
+  const files = [];
+  let scannedItems = 0;
+  let complete = true;
+
+  scan: while (pending.length > 0 && Object.keys(visited).length < MAX_FOLDERS && files.length < MAX_FILES) {
+    const folderId = pending.shift();
+    if (visited[folderId]) continue;
+    visited[folderId] = true;
+    const folder = DriveApp.getFolderById(folderId);
+    const iterator = folder.getFiles();
+    while (iterator.hasNext()) {
+      scannedItems++;
+      if (scannedItems > MAX_SCANNED_ITEMS) {
+        complete = false;
+        break scan;
+      }
+      const file = iterator.next();
+      const mimeType = file.getMimeType();
+      if (mimeType !== DRIVE_PDF_MIME && mimeType !== DRIVE_DOC_MIME) continue;
+      files.push({
+        id: file.getId(),
+        name: file.getName().slice(0, 500),
+        mimeType: mimeType,
+        size: file.getSize(),
+        modifiedTime: file.getLastUpdated().toISOString(),
+        webViewLink: file.getUrl(),
+      });
+      if (files.length >= MAX_FILES) {
+        complete = false;
+        break scan;
+      }
+    }
+
+    const childFolders = folder.getFolders();
+    while (childFolders.hasNext()) {
+      scannedItems++;
+      if (scannedItems > MAX_SCANNED_ITEMS) {
+        complete = false;
+        break scan;
+      }
+      const child = childFolders.next();
+      if (!visited[child.getId()]) pending.push(child.getId());
+    }
+  }
+  if (pending.length > 0) complete = false;
+  files.sort((left, right) => left.name.localeCompare(right.name));
+  return { files: files, complete: complete };
+}
+
+function downloadCoursePdf(rootFolderId, fileId) {
+  if (!isFileInsideCourseFolder(rootFolderId, fileId)) throw new Error('File is outside the configured course folder.');
+  const file = DriveApp.getFileById(fileId);
+  const originalMimeType = file.getMimeType();
+  if (originalMimeType !== DRIVE_PDF_MIME && originalMimeType !== DRIVE_DOC_MIME) {
+    throw new Error('Only PDF files and Google Docs are supported.');
+  }
+  const blob = originalMimeType === DRIVE_DOC_MIME
+    ? file.getAs(DRIVE_PDF_MIME).setName(file.getName() + '.pdf')
+    : file.getBlob();
+  const bytes = blob.getBytes();
+  if (bytes.length === 0 || bytes.length > MAX_PDF_BYTES) throw new Error('Course PDF exceeds the 10 MiB bridge limit.');
+  return {
+    mimeType: DRIVE_PDF_MIME,
+    dataBase64: Utilities.base64Encode(bytes),
+  };
+}
+
+function isFileInsideCourseFolder(rootFolderId, fileId) {
+  const file = DriveApp.getFileById(fileId);
+  const pending = [];
+  const parents = file.getParents();
+  while (parents.hasNext()) pending.push(parents.next());
+  const visited = {};
+  let checked = 0;
+  while (pending.length > 0 && checked < MAX_FOLDERS) {
+    const folder = pending.shift();
+    const folderId = folder.getId();
+    if (folderId === rootFolderId) return true;
+    if (visited[folderId]) continue;
+    visited[folderId] = true;
+    checked++;
+    const grandparents = folder.getParents();
+    while (grandparents.hasNext()) pending.push(grandparents.next());
+  }
+  return false;
+}
+
+function constantTimeEqual(left, right) {
+  if (left.length !== right.length) return false;
+  let difference = 0;
+  for (let index = 0; index < left.length; index++) difference |= left.charCodeAt(index) ^ right.charCodeAt(index);
+  return difference === 0;
+}
+
+function jsonOutput(value) {
+  return ContentService.createTextOutput(JSON.stringify(value)).setMimeType(ContentService.MimeType.JSON);
+}

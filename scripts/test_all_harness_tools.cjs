@@ -12,6 +12,7 @@ async function main() {
   const { videoDownloaderPlugin } = await import('../dist/plugins/video-downloader/video-plugin.js');
   const { groupAdminPlugin } = await import('../dist/plugins/group-admin/admin-plugin.js');
   const { documentReaderPlugin } = await import('../dist/plugins/document-reader/document-plugin.js');
+  const { courseMaterialsPlugin } = await import('../dist/plugins/course-materials/course-materials-plugin.js');
   const { schedulerPlugin } = await import('../dist/plugins/scheduler/scheduler-plugin.js');
   const { linkSummarizerPlugin } = await import('../dist/plugins/link-summarizer/link-plugin.js');
   const { conversationExportPlugin } = await import('../dist/plugins/export/export-plugin.js');
@@ -38,6 +39,7 @@ async function main() {
     videoDownloaderPlugin,
     groupAdminPlugin,
     documentReaderPlugin,
+    courseMaterialsPlugin,
     schedulerPlugin,
     linkSummarizerPlugin,
     conversationExportPlugin,

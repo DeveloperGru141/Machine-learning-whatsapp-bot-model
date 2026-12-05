@@ -1,5 +1,6 @@
 import { IPlugin, BotTool, ExecutionContext, ToolResult } from './types.js';
 import { isDirectContactSendRequest, requiresCurrentWebEvidence } from '../agent/query-intent.js';
+import { shouldSearchCourseMaterials } from '../agent/study-intent.js';
 
 export class PluginRegistry {
   private plugins: Map<string, IPlugin> = new Map();
@@ -170,6 +171,18 @@ export class PluginRegistry {
   public async getRelevantToolDefinitions(userMessage: string, isGroup?: boolean, _chatJid?: string): Promise<any[]> {
     const text = (userMessage || '').toLowerCase();
     const selected = new Set<string>();
+
+    // Departmental course questions use the private, indexed Google Drive corpus.
+    if (shouldSearchCourseMaterials(userMessage)) selected.add('search_course_materials');
+    if (/\b(?:list|show|what|which|available)\b/.test(text) && /\b(?:course pdfs?|course materials?|lecture notes?|handouts?)\b/.test(text)) {
+      selected.add('list_course_pdfs');
+    }
+    if (/\b(?:send|share|give|attach|provide|drop|forward)\b/.test(text) && /\b(?:course pdf|pdf|lecture notes?|handout|course material)\b/.test(text)) {
+      selected.add('send_course_pdf');
+    }
+    if (/\b(?:sync|refresh|reindex|update)\b/.test(text) && /\b(?:course pdfs?|course materials?|drive(?: index| folder)?|lecture notes?)\b/.test(text)) {
+      selected.add('sync_course_materials');
+    }
 
     // 1. Diagnostics, Status, Executive Briefing & Bot Health
     if (

@@ -28,7 +28,6 @@ import { ExecutionContext } from '../plugins/types.js';
 import { patternMiner } from '../learning/pattern-miner.js';
 import { batchLearner } from '../learning/batch-learner.js';
 import { downloadMediaMessageBounded } from '../security/media-limits.js';
-import { analyzeVoiceNote } from './transcription.js';
 import { inspectUrlSafety } from '../plugins/link-summarizer/link-plugin.js';
 import { analyzeImageBuffer } from './vision.js';
 import { readLimitedResponse } from '../security/url-policy.js';
@@ -40,6 +39,8 @@ import { antiSpamFilter } from './anti-spam.js';
 import { healthMonitor } from './health-monitor.js';
 import { analyticsEngine } from './analytics.js';
 import { userRateLimiter } from './rate-limiter.js';
+import { prepareVoiceNoteReply } from './voice-note-policy.js';
+import { transcribeAudioBuffer } from './transcription.js';
 import { userProfileManager } from '../memory/user-profiles.js';
 import { contactService } from '../memory/contact-service.js';
 import { setSchedulerSocket } from '../plugins/scheduler/scheduler-plugin.js';
@@ -2269,45 +2270,19 @@ export class WhatsAppClient {
 
     let promptText = cleanedText;
     const isIncomingVoiceNote = normalized.contentType === 'audio';
+    let voiceNoteNeedsTypedQuestion = false;
+    let voiceNoteDirectReply = '';
 
-    // Process Voice Notes: Listen to voice notes and transcribe with Groq Whisper
+    // Understand voice notes privately, then answer directly without sending a transcript card.
+    // Do not save incoming audio as a voice sample.
     if (isIncomingVoiceNote) {
-      try {
-        console.log(`[WhatsAppClient] Downloading voicenote from ${normalized.senderName}...`);
+      const voicePlan = await prepareVoiceNoteReply(cleanedText, async () => {
         const audioBuffer = await downloadMediaMessageBounded(msg, 12 * 1024 * 1024);
-
-        // If sent by creator & owner Ademola, save as a high-fidelity voice sample for ElevenLabs voice cloning
-        if (isOwnerUser && audioBuffer && audioBuffer.length > 5000) {
-          try {
-            const voiceDir = path.resolve('./data/voice_samples');
-            if (!fs.existsSync(voiceDir)) fs.mkdirSync(voiceDir, { recursive: true });
-            const sampleFile = path.join(voiceDir, 'ademola_voice_sample.ogg');
-            fs.writeFileSync(sampleFile, audioBuffer);
-            await setBotSetting('ademola_voice_sample_at', String(Date.now()));
-            await setBotSetting('ademola_voice_sample_path', sampleFile);
-            console.log(`[WhatsAppClient] 🎙️ Saved fresh voice sample from Ademola (${audioBuffer.length} bytes) for TTS voice cloning!`);
-          } catch (sampleErr: any) {
-            console.warn('[WhatsAppClient] Could not save voice sample:', sampleErr.message);
-          }
-        }
-
-        const analysis = await analyzeVoiceNote(audioBuffer);
-        const transcript = analysis?.transcript || null;
-        const summary = analysis?.summary || '';
-
-        if (transcript) {
-          if (!normalized.isGroup && this.sock) {
-            const vnCard = `🎙️ *Voice Note Transcribed:*\n"${transcript}"\n\n💡 *Summary:*\n${summary}`;
-            await OutboundSender.replyText(this.sock, normalized.chatJid, vnCard, msg);
-          }
-          promptText = `[User sent a voice message]: "${transcript}"\n[Voice Note Summary]: "${summary}"\n(Reply naturally and clearly to their voice note in authentic Nigerian WhatsApp flow)`;
-        } else {
-          promptText = `[User sent a voice message — reply with a natural text response]`;
-        }
-      } catch (err: any) {
-        console.error('[WhatsAppClient] Voicenote processing error:', err.message);
-        promptText = `[User sent a voice message — reply with a natural text response]`;
-      }
+        return audioBuffer ? transcribeAudioBuffer(audioBuffer) : null;
+      });
+      voiceNoteNeedsTypedQuestion = voicePlan.needsTypedQuestion;
+      voiceNoteDirectReply = voicePlan.directReply || '';
+      promptText = voicePlan.promptText;
       await chatLogger.updateLatestMessageText(normalized.chatJid, 'audio', promptText);
     } else if (normalized.contentType === 'image') {
       // Process Image: Read visual content with Vision
@@ -2333,11 +2308,10 @@ export class WhatsAppClient {
 
     if (!promptText) return;
 
-    const voiceLanguageSample = promptText.match(/message\]: "([\s\S]*?)"\n\[Voice Note Summary\]/)?.[1];
     if (!normalized.isGroup) {
       await userProfileManager.observeMessageLanguage(
         normalized.senderJid,
-        voiceLanguageSample || normalized.text || cleanedText || ''
+        normalized.text || cleanedText || ''
       );
     }
 
@@ -2464,7 +2438,11 @@ export class WhatsAppClient {
           stopTyping = antiBanEngine.startTypingHeartbeat(sock, normalized.chatJid);
           // 2. Light natural cadence pause (50ms in DM, 300-600ms in group)
           await antiBanEngine.simulateReadingDelay(incomingCharLen, normalized.isGroup, isOwner);
-          await agentHarness.handleMessage(promptText, context);
+          if (voiceNoteNeedsTypedQuestion) {
+            await context.replyText(voiceNoteDirectReply);
+          } else {
+            await agentHarness.handleMessage(promptText, context);
+          }
           if (liveAttemptClaimed) {
             await chatLogger.finishUnrepliedAttempt(Number(inboundLogId), liveOutboundDispatched);
             liveAttemptCompleted = true;

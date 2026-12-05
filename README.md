@@ -7,6 +7,7 @@ A TypeScript WhatsApp bot built with Baileys, an LLM agent, modular tools, and a
 ## What it does
 
 - Replies to text and supported media messages through a configurable LLM provider.
+- Supports an interactive study-buddy mode with page-cited retrieval from departmental course PDFs stored in Google Drive.
 - Uses per-chat conversation summaries, recent history, and user preferences for continuity.
 - Matches a DM partner's current language and register. Clear language preferences can be saved to that person's profile.
 - Uses the voice-note tool when asked to record or send speech, with the recipient's saved or current language preference.
@@ -76,6 +77,18 @@ A TypeScript WhatsApp bot built with Baileys, an LLM agent, modular tools, and a
 Set a unique, high-entropy `ADMIN_API_KEY` in the deployment environment before opening `/pair`. The browser will show an HTTP Basic sign-in prompt; use any username and the key as the password. The key is also accepted as a Bearer token or `x-admin-key` header for admin APIs. Pairing codes, QR payloads, logs, and session bundles are never served anonymously, and admin keys in URL query parameters are not accepted.
 
 The HTTP server exposes health/status routes, including `/health`. Do not expose operational routes publicly without the protections configured for your deployment.
+
+## Department course PDFs and study-buddy mode
+
+The course-material adapter supports two read-only Drive connections. The service-account route uses Google's Drive API: create a Google Cloud service account, enable the Drive API, share the department folder with its email as a Viewer, then mount its JSON key as a Render secret file. For a no-Cloud-Console route, copy `integrations/google-drive-apps-script/Code.gs` into an Apps Script project signed into the Drive owner account, replace `COURSE_FOLDER_ID`, run `setupCourseDriveBridge`, then deploy as a web app executing as you. The web app needs anonymous access so Render can call it; every request is protected by the generated high-entropy token, and the script only exposes files below the configured folder. Put its `/exec` URL and generated token in Render as `GOOGLE_DRIVE_APPS_SCRIPT_URL` and `GOOGLE_DRIVE_APPS_SCRIPT_TOKEN`. The Apps Script route is limited to 10 MiB per PDF; the service-account route supports 25 MiB. The Apps Script built-in Drive service may have limitations with Shared Drives; use a normal folder in My Drive or the service-account route where Shared Drive access is supported.
+
+Set `GOOGLE_DRIVE_FOLDER_ID` to the course folder ID for either route. `GOOGLE_DRIVE_SYNC_INTERVAL_MINUTES` controls refresh cadence (15–1440 minutes; default 360). The bot indexes PDFs and Google Docs exported as PDFs at startup and on the configured interval; students can ask course questions, request the list of indexed PDFs, or ask for an original PDF in the current chat. Only the bot owner can manually request a Drive re-index.
+
+Extracted text and page-numbered chunks are stored in the configured database, including Turso when the app is configured to use it. Answers that use the index should cite the filename and page and should say when the course PDFs do not support a requested fact. The adapter lists up to 500 files and downloads PDFs up to 25 MiB; indexing extracts selectable text from up to 300 pages/6 MiB per file. Scanned image-only PDFs are reported as unreadable because OCR is not included. The normal attached-document reader retains its smaller per-file response limits.
+
+Academic answers receive one short playful study nudge. Wording rotates per chat and avoids repeating a nudge for 30 days; academic dialogue examples feed the existing style adapter. Incoming voice notes are recognized privately so the bot can answer their content directly; it does not send a separate transcript before the answer or save incoming audio as a voice sample. If recognition fails, the bot asks the sender to resend or type the question.
+
+The Codex Google Drive connector and the bot's Drive adapter are separate. The bot adapter needs its own service-account credential file and folder ID in the Render deployment.
 
 ## Memory and language preferences
 

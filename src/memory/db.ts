@@ -440,6 +440,39 @@ export async function initDatabase() {
       updated_at INTEGER NOT NULL
     );
 
+    -- Read-only departmental course catalogue and extracted page chunks from Google Drive.
+    CREATE TABLE IF NOT EXISTS course_documents (
+      drive_file_id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      mime_type TEXT NOT NULL,
+      modified_time TEXT,
+      checksum TEXT,
+      web_view_link TEXT,
+      chunk_count INTEGER NOT NULL DEFAULT 0,
+      indexed_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_course_documents_name ON course_documents(name);
+
+    CREATE TABLE IF NOT EXISTS course_document_chunks (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      drive_file_id TEXT NOT NULL,
+      chunk_index INTEGER NOT NULL,
+      page_start INTEGER NOT NULL,
+      page_end INTEGER NOT NULL,
+      text TEXT NOT NULL,
+      embedding TEXT NOT NULL,
+      UNIQUE(drive_file_id, chunk_index)
+    );
+    CREATE INDEX IF NOT EXISTS idx_course_document_chunks_file ON course_document_chunks(drive_file_id, chunk_index);
+
+    CREATE TABLE IF NOT EXISTS study_reminder_history (
+      chat_jid TEXT NOT NULL,
+      content_hash TEXT NOT NULL,
+      used_at INTEGER NOT NULL,
+      PRIMARY KEY (chat_jid, content_hash)
+    );
+    CREATE INDEX IF NOT EXISTS idx_study_reminder_history_used ON study_reminder_history(chat_jid, used_at);
+
     -- Anti-ViewOnce Media Vault (captured view-once images/videos/audio)
     CREATE TABLE IF NOT EXISTS view_once_messages (
       id INTEGER PRIMARY KEY AUTOINCREMENT,

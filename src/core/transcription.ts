@@ -52,7 +52,7 @@ export async function transcribeAudioBuffer(audioBuffer: Buffer): Promise<string
       const data = (await res.json()) as { text?: string };
       const transcription = data.text?.trim() || null;
       if (transcription) {
-        console.log(`[Transcription] 🎙️ Heard voicenote (${model}): "${transcription.slice(0, 80)}..."`);
+        console.log(`[Transcription] 🎙️ Voice note recognized with ${model}.`);
         return transcription;
       }
     } catch (err: any) {

@@ -24,6 +24,9 @@ export class StyleAdapter {
     if (/\b(micah|david|femi|contact|contacts|address book|phone number|save contact|saved contact|my contacts|who is in your)\b/i.test(lower)) {
       return 'contacts';
     }
+    if (/\b(course|lecture|assignment|exam|quiz|study|revision|department|handout|syllabus|homework|coursework|academic)\b/i.test(lower)) {
+      return 'academic';
+    }
     if (/^(hi|hello|hey|yo|sup|good morning|gm|good afternoon|good evening|howdy)\b/i.test(lower)) {
       return 'greeting';
     }
@@ -157,6 +160,14 @@ export class StyleAdapter {
             response_text: "Werey dey disguise! Who leave mental hospital gate open for you? Wetin you need boss? 😂",
             response_type: "text",
           }
+        );
+      }
+
+      if (targetVibe === 'academic' && targeted.length === 0) {
+        exemplars.push(
+          { context_text: 'Help me understand this course topic', response_text: 'Let’s break it down with the course notes first, then I’ll explain the tricky bit in plain language.', response_type: 'text' },
+          { context_text: 'I have an assignment and I am lost', response_text: 'Send the question or the relevant lecture page. We’ll work it through one step at a time—no academic panic needed yet.', response_type: 'text' },
+          { context_text: 'Remind me to study', response_text: 'Read one small section today. Your future self is tired of doing emergency rescue at 2 a.m.', response_type: 'text' }
         );
       }
     }

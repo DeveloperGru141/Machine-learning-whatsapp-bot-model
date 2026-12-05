@@ -43,6 +43,11 @@ const envSchema = z.object({
   DATABASE_PATH: z.string().default('./data/bot.sqlite'),
   TURSO_DATABASE_URL: z.string().optional(),
   TURSO_AUTH_TOKEN: z.string().optional(),
+  GOOGLE_DRIVE_FOLDER_ID: z.string().optional(),
+  GOOGLE_DRIVE_CREDENTIALS_FILE: z.string().optional(),
+  GOOGLE_DRIVE_APPS_SCRIPT_URL: z.string().optional(),
+  GOOGLE_DRIVE_APPS_SCRIPT_TOKEN: z.string().optional(),
+  GOOGLE_DRIVE_SYNC_INTERVAL_MINUTES: z.coerce.number().int().min(15).max(1440).default(360),
 });
 
 const parsed = envSchema.safeParse(process.env);
@@ -141,6 +146,13 @@ export const config = {
   turso: {
     databaseUrl: process.env.TURSO_DATABASE_URL || '',
     authToken: process.env.TURSO_AUTH_TOKEN || '',
+  },
+  googleDrive: {
+    folderId: process.env.GOOGLE_DRIVE_FOLDER_ID || '',
+    credentialsFile: process.env.GOOGLE_DRIVE_CREDENTIALS_FILE || '/etc/secrets/google-drive-service-account.json',
+    appsScriptUrl: process.env.GOOGLE_DRIVE_APPS_SCRIPT_URL || '',
+    appsScriptToken: process.env.GOOGLE_DRIVE_APPS_SCRIPT_TOKEN || '',
+    syncIntervalMinutes: Math.min(1440, Math.max(15, Number(process.env.GOOGLE_DRIVE_SYNC_INTERVAL_MINUTES || 360) || 360)),
   },
 };
 
