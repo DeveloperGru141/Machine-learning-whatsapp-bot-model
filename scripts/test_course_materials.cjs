@@ -1,5 +1,8 @@
 const assert = require('node:assert/strict');
 const { generateKeyPairSync } = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
 
 function pdfBytes(label) {
   return Buffer.from(`%PDF-1.4\n${label}\n%%EOF`, 'ascii');
@@ -160,6 +163,75 @@ async function testAppsScriptDriveAdapter() {
     'Safe Apps Script rejection codes should be visible in per-file sync diagnostics.');
 }
 
+function loadAppsScriptBridge(getFileById) {
+  const scriptProperties = {
+    COURSE_DRIVE_BRIDGE_TOKEN: 'bridge-test-secret',
+    COURSE_DRIVE_FOLDER_ID: 'department-folder-123',
+  };
+  const context = {
+    console: { error() {}, log() {} },
+    PropertiesService: {
+      getScriptProperties: () => ({ getProperty: (key) => scriptProperties[key] || null }),
+    },
+    ContentService: {
+      MimeType: { JSON: 'application/json' },
+      createTextOutput: (text) => ({ text, setMimeType() { return this; } }),
+    },
+    DriveApp: { getFileById },
+    Utilities: { base64Encode: (bytes) => Buffer.from(bytes).toString('base64') },
+  };
+  const sourcePath = path.resolve(__dirname, '../integrations/google-drive-apps-script/Code.gs');
+  vm.runInNewContext(fs.readFileSync(sourcePath, 'utf8'), context, { filename: sourcePath });
+  return context;
+}
+
+function appsScriptIterator(items) {
+  let index = 0;
+  return {
+    hasNext: () => index < items.length,
+    next: () => items[index++],
+  };
+}
+
+function testAppsScriptBridgeErrorHandling() {
+  const unavailableBridge = loadAppsScriptBridge(() => {
+    throw new Error('Exception: Invalid argument: id');
+  });
+  assert.equal(unavailableBridge.constantTimeEqual(), false,
+    'Missing credentials must fail closed rather than throw while reading length.');
+  assert.throws(() => unavailableBridge.downloadCoursePdf('department-folder-123', undefined), /invalid_file/,
+    'Running the downloader helper without a file ID should fail cleanly before calling DriveApp.');
+  assert.deepEqual(JSON.parse(unavailableBridge.doPost().text), { ok: false, error: 'invalid_request' },
+    'Running the web-app handler without an HTTP event should return a safe error instead of throwing.');
+  assert.deepEqual(JSON.parse(unavailableBridge.doPost({
+    postData: { contents: JSON.stringify({ action: 'list', folderId: 'department-folder-123' }) },
+  }).text), { ok: false, error: 'unauthorized' }, 'A missing bridge token must be rejected safely.');
+  assert.deepEqual(JSON.parse(unavailableBridge.doPost({
+    postData: { contents: JSON.stringify({
+      action: 'download', fileId: 'valid-looking-file-id', token: 'bridge-test-secret', folderId: 'department-folder-123',
+    }) },
+  }).text), { ok: false, error: 'drive_file_unavailable' },
+  'A stale or invalid Drive file ID should be classified per file instead of returning request_failed.');
+
+  const rootFolder = { getId: () => 'department-folder-123', getParents: () => appsScriptIterator([]) };
+  const file = {
+    getParents: () => appsScriptIterator([rootFolder]),
+    getMimeType: () => 'application/pdf',
+    getBlob: () => ({ getBytes: () => Buffer.from('%PDF-1.4 test') }),
+  };
+  const workingBridge = loadAppsScriptBridge((fileId) => {
+    assert.equal(fileId, 'valid-looking-file-id');
+    return file;
+  });
+  const success = JSON.parse(workingBridge.doPost({
+    postData: { contents: JSON.stringify({
+      action: 'download', fileId: 'valid-looking-file-id', token: 'bridge-test-secret', folderId: 'department-folder-123',
+    }) },
+  }).text);
+  assert.equal(success.ok, true, 'A valid in-folder PDF should still download through the bridge.');
+  assert.equal(Buffer.from(success.dataBase64, 'base64').toString(), '%PDF-1.4 test');
+}
+
 async function testOcrProcessSpawnRetry() {
   const { EventEmitter } = require('node:events');
   const { PassThrough } = require('node:stream');
@@ -206,6 +278,7 @@ async function main() {
     import('../dist/learning/style-adapter.js'),
   ]);
   await initDatabase();
+  testAppsScriptBridgeErrorHandling();
   await testGoogleDriveAdapter();
   await testAppsScriptDriveAdapter();
   await testOcrProcessSpawnRetry();

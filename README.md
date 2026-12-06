@@ -15,7 +15,7 @@ A TypeScript WhatsApp bot built with Baileys, an LLM agent, modular tools, and a
 - Keeps a durable per-message retry queue for unanswered DMs and scopes cross-chat history and bot-action recall to the current user’s chats and groups.
 - Resolves phone-number JIDs and Baileys LID aliases to the same saved contact when sync data provides both.
 - Provides modular tools for memory, contacts, groups, scheduling, web search, documents, media, and voice notes.
-- Uses Firecrawl Search v2 for live web results when `FIRECRAWL_API_KEY` is configured; stable general-knowledge questions stay on the model, and only validated direct public URLs become source links.
+- Uses Firecrawl Search v2 for live web results when `FIRECRAWL_API_KEY` is configured; stable general-knowledge questions stay on the model, and search replies return findings without source links.
 - Publishes scheduled WhatsApp Status content through one status send path that strips internal reasoning and tool markup.
 - Limits status memes to two per WAT day with at least six hours between posts; one daily meme slot is randomized in the afternoon/evening window.
 - Applies bounded inbound request concurrency and per-user rate limits.

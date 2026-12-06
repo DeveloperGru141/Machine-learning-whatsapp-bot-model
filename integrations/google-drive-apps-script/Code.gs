@@ -33,10 +33,13 @@ function doPost(event) {
     const raw = event && event.postData && event.postData.contents;
     if (typeof raw !== 'string' || raw.length > 2048) return jsonOutput({ ok: false, error: 'invalid_request' });
     const request = JSON.parse(raw);
+    if (!request || typeof request !== 'object' || Array.isArray(request)) {
+      return jsonOutput({ ok: false, error: 'invalid_request' });
+    }
     const properties = PropertiesService.getScriptProperties();
     const expectedToken = properties.getProperty('COURSE_DRIVE_BRIDGE_TOKEN') || '';
     const folderId = properties.getProperty('COURSE_DRIVE_FOLDER_ID') || '';
-    if (!expectedToken || !constantTimeEqual(String(request.token || ''), expectedToken)) {
+    if (!expectedToken || typeof request.token !== 'string' || !constantTimeEqual(request.token, expectedToken)) {
       return jsonOutput({ ok: false, error: 'unauthorized' });
     }
     if (!folderId || request.folderId !== folderId) return jsonOutput({ ok: false, error: 'invalid_folder' });
@@ -58,6 +61,8 @@ function doPost(event) {
 
 function safeBridgeErrorCode(error) {
   const message = String(error && error.message || '').toLowerCase();
+  if (message === 'invalid_file') return 'invalid_file';
+  if (message === 'drive_file_unavailable' || isUnavailableDriveFileError(error)) return 'drive_file_unavailable';
   if (message.indexOf('outside the configured course folder') >= 0) return 'file_outside_folder';
   if (message.indexOf('exceeds the 10 mib bridge limit') >= 0 || message.indexOf('too large') >= 0) return 'pdf_size_limit';
   if (message.indexOf('only pdf files') >= 0 || message.indexOf('supported') >= 0) return 'unsupported_file';
@@ -124,8 +129,7 @@ function listCourseFiles(rootFolderId) {
 }
 
 function downloadCoursePdf(rootFolderId, fileId) {
-  if (!isFileInsideCourseFolder(rootFolderId, fileId)) throw new Error('File is outside the configured course folder.');
-  const file = DriveApp.getFileById(fileId);
+  const file = getCourseFile(rootFolderId, fileId);
   const originalMimeType = file.getMimeType();
   if (originalMimeType !== DRIVE_PDF_MIME && originalMimeType !== DRIVE_DOC_MIME) {
     throw new Error('Only PDF files and Google Docs are supported.');
@@ -141,8 +145,20 @@ function downloadCoursePdf(rootFolderId, fileId) {
   };
 }
 
-function isFileInsideCourseFolder(rootFolderId, fileId) {
-  const file = DriveApp.getFileById(fileId);
+function getCourseFile(rootFolderId, fileId) {
+  if (typeof rootFolderId !== 'string' || !/^[A-Za-z0-9_-]{5,200}$/.test(rootFolderId) ||
+      typeof fileId !== 'string' || !/^[A-Za-z0-9_-]{5,200}$/.test(fileId)) {
+    throw new Error('invalid_file');
+  }
+  let file;
+  try {
+    file = DriveApp.getFileById(fileId);
+  } catch (error) {
+    if (isUnavailableDriveFileError(error)) {
+      throw new Error('drive_file_unavailable');
+    }
+    throw error;
+  }
   const pending = [];
   const parents = file.getParents();
   while (parents.hasNext()) pending.push(parents.next());
@@ -151,21 +167,30 @@ function isFileInsideCourseFolder(rootFolderId, fileId) {
   while (pending.length > 0 && checked < MAX_FOLDERS) {
     const folder = pending.shift();
     const folderId = folder.getId();
-    if (folderId === rootFolderId) return true;
+    if (folderId === rootFolderId) return file;
     if (visited[folderId]) continue;
     visited[folderId] = true;
     checked++;
     const grandparents = folder.getParents();
     while (grandparents.hasNext()) pending.push(grandparents.next());
   }
-  return false;
+  throw new Error('File is outside the configured course folder.');
 }
 
 function constantTimeEqual(left, right) {
+  if (typeof left !== 'string' || typeof right !== 'string') return false;
   if (left.length !== right.length) return false;
   let difference = 0;
   for (let index = 0; index < left.length; index++) difference |= left.charCodeAt(index) ^ right.charCodeAt(index);
   return difference === 0;
+}
+
+function isUnavailableDriveFileError(error) {
+  const message = String(error && error.message || '').toLowerCase();
+  return message.indexOf('invalid argument: id') >= 0 ||
+    message.indexOf('file not found') >= 0 ||
+    message.indexOf('no item with the given id') >= 0 ||
+    message.indexOf('does not exist') >= 0;
 }
 
 function jsonOutput(value) {

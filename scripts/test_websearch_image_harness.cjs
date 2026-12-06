@@ -90,7 +90,7 @@ async function main() {
         success: true,
         data: {
           web: [
-            { title: 'Firecrawl API result', url: 'https://publisher.example/story', description: 'A current result with a usable direct article link.', markdown: '# Current source content with additional evidence.' },
+            { title: 'Firecrawl API result', url: 'https://publisher.example/story', description: 'A current result with a usable direct article link.', markdown: '# Current source [content](https://publisher.example/story) with additional evidence.' },
             { title: 'Redirect result', url: 'https://duckduckgo.com/l/?uddg=https%3A%2F%2Fpublisher.example%2Fstory', description: 'A search redirect must not become evidence.' },
             { title: 'Private result', url: 'http://127.0.0.1/private', description: 'This private URL must not become evidence.' },
             { title: 'Credential result', url: 'https://user:pass@publisher.example/private', description: 'Credential URLs must not become evidence.' },
@@ -105,7 +105,13 @@ async function main() {
     assert.equal(firecrawlResult.success, true);
     assert.deepEqual(firecrawlResult.evidence.sources, ['https://publisher.example/story']);
     assert.equal(firecrawlResult.data.length, 1, 'Redirect, private, and credential URLs must be excluded.');
+    assert.deepEqual(firecrawlResult.data[0], {
+      title: 'Firecrawl API result',
+      snippet: 'Current source content with additional evidence.',
+    }, 'Search results sent to the model should not expose publisher URLs.');
+    assert.doesNotMatch(firecrawlResult.message, /https?:\/\//i, 'The model-facing search message must not contain source URLs.');
     assert.match(firecrawlResult.message, /untrusted source material/i);
+    assert.match(firecrawlResult.message, /do not include source links or citations/i);
     assert.equal(hasFreshLiveEvidence(firecrawlResult.evidence), true);
     assert.equal(fetchCalls.length, 1, 'Stable, unconfigured, and invalid requests must not call Firecrawl.');
 
