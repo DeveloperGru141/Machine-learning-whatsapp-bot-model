@@ -2,7 +2,11 @@ import { CourseDriveSource, DriveCourseFile, GOOGLE_DOC_MIME, GOOGLE_PDF_MIME } 
 
 const MAX_BRIDGE_PDF_BYTES = 75 * 1024 * 1024;
 const MAX_INLINE_PDF_BYTES = 10 * 1024 * 1024;
-const PDF_CHUNK_BYTES = 4 * 1024 * 1024;
+const PDF_CHUNK_BYTES = 1 * 1024 * 1024;
+// Accept replies from the previously deployed 4 MiB chunk bridge during rollout.
+const MAX_COMPATIBLE_PDF_CHUNK_BYTES = 4 * 1024 * 1024;
+const REQUEST_TIMEOUT_MS = 90_000;
+const MAX_REQUEST_ATTEMPTS = 3;
 const MAX_BRIDGE_FILES = 500;
 
 function cleanCoursePath(value: unknown): string {
@@ -21,12 +25,24 @@ function bridgeErrorCode(value: unknown): string {
 }
 
 function isRetryableNetworkFailure(error: unknown): boolean {
-  const causeCode = (error as { cause?: { code?: unknown } } | null)?.cause?.code;
+  const errorLike = error as { name?: unknown; cause?: { code?: unknown } } | null;
+  const name = typeof errorLike?.name === 'string' ? errorLike.name : '';
+  if (name === 'AbortError' || name === 'TimeoutError') return true;
+  const causeCode = errorLike?.cause?.code;
   const code = typeof causeCode === 'string' ? causeCode : '';
   return error instanceof TypeError && (
-    /fetch failed|network error/i.test(error.message)
+    /fetch failed|network error|timed? ?out|terminated/i.test(error.message)
     || ['ECONNRESET', 'ETIMEDOUT', 'EAI_AGAIN', 'ENETUNREACH', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_SOCKET'].includes(code)
   );
+}
+
+function isRetryableBridgeFailure(error: unknown): boolean {
+  const message = String((error as Error)?.message || error || '');
+  return /\((?:drive_quota|drive_read_failed|request_failed)\)\.?$/.test(message);
+}
+
+function waitBeforeRetry(attempt: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 300 * (attempt + 1)));
 }
 
 interface AppsScriptDriveAdapterOptions {
@@ -45,6 +61,7 @@ interface AppsScriptResponse {
   dataBase64?: string;
   totalBytes?: number;
   offset?: number;
+  chunkBytes?: number;
 }
 
 /** Drive adapter for a token-gated Google Apps Script web app; no Cloud Console key required. */
@@ -84,33 +101,54 @@ export class AppsScriptDriveAdapter implements CourseDriveSource {
   }
 
   private async request(payload: Record<string, unknown>): Promise<AppsScriptResponse> {
-    let response: Response | undefined;
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = 0; attempt < MAX_REQUEST_ATTEMPTS; attempt++) {
+      let response: Response;
       try {
         response = await this.fetchImpl(this.getEndpoint(), {
           method: 'POST',
           redirect: 'follow',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ ...payload, token: this.options.token, folderId: this.options.folderId }),
-          signal: AbortSignal.timeout(60_000),
+          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
         });
-        break;
       } catch (error) {
-        if (attempt > 0 || !isRetryableNetworkFailure(error)) throw error;
-        await new Promise((resolve) => setTimeout(resolve, 300));
+        if (attempt + 1 >= MAX_REQUEST_ATTEMPTS || !isRetryableNetworkFailure(error)) throw error;
+        await waitBeforeRetry(attempt);
+        continue;
       }
+
+      if (!response.ok) {
+        if ([408, 429, 500, 502, 503, 504].includes(response.status) && attempt + 1 < MAX_REQUEST_ATTEMPTS) {
+          await waitBeforeRetry(attempt);
+          continue;
+        }
+        throw new Error(`Google Apps Script Drive bridge returned HTTP ${response.status}.`);
+      }
+      const finalUrl = response.url ? new URL(response.url) : this.getEndpoint();
+      if (finalUrl.protocol !== 'https:' || !['script.google.com', 'script.googleusercontent.com'].includes(finalUrl.hostname)) {
+        throw new Error('Google Apps Script returned an unexpected response host.');
+      }
+      let result: AppsScriptResponse;
+      try {
+        result = await response.json() as AppsScriptResponse;
+      } catch {
+        if (attempt + 1 < MAX_REQUEST_ATTEMPTS) {
+          await waitBeforeRetry(attempt);
+          continue;
+        }
+        throw new Error('Google Apps Script returned an invalid JSON response.');
+      }
+      if (!result || result.ok !== true) {
+        const error = new Error(`Google Apps Script rejected the Drive request (${bridgeErrorCode(result?.error)}).`);
+        if (attempt + 1 < MAX_REQUEST_ATTEMPTS && isRetryableBridgeFailure(error)) {
+          await waitBeforeRetry(attempt);
+          continue;
+        }
+        throw error;
+      }
+      return result;
     }
-    if (!response) throw new Error('Google Apps Script Drive bridge returned no response.');
-    if (!response.ok) throw new Error(`Google Apps Script Drive bridge returned HTTP ${response.status}.`);
-    const finalUrl = response.url ? new URL(response.url) : this.getEndpoint();
-    if (finalUrl.protocol !== 'https:' || !['script.google.com', 'script.googleusercontent.com'].includes(finalUrl.hostname)) {
-      throw new Error('Google Apps Script returned an unexpected response host.');
-    }
-    const result = await response.json() as AppsScriptResponse;
-    if (!result || result.ok !== true) {
-      throw new Error(`Google Apps Script rejected the Drive request (${bridgeErrorCode(result?.error)}).`);
-    }
-    return result;
+    throw new Error('Google Apps Script Drive bridge returned no response.');
   }
 
   public async listCoursePdfs(): Promise<DriveCourseFile[]> {
@@ -142,7 +180,7 @@ export class AppsScriptDriveAdapter implements CourseDriveSource {
       throw new Error('Only PDF files and native Google Docs can be downloaded as course PDFs.');
     }
     if (file.mimeType === GOOGLE_PDF_MIME && Number(file.size) > MAX_INLINE_PDF_BYTES) {
-      return this.downloadPdfInChunks(file.id);
+      return this.downloadPdfInChunks(file.id, Number(file.size));
     }
 
     try {
@@ -151,25 +189,26 @@ export class AppsScriptDriveAdapter implements CourseDriveSource {
         throw new Error('Google Apps Script did not return a PDF file.');
       }
       const pdf = Buffer.from(response.dataBase64, 'base64');
+      if (file.mimeType === GOOGLE_PDF_MIME) this.validateExpectedSize(pdf, file.size);
       return this.validatePdf(pdf);
     } catch (error) {
       // A stale/missing size field should not force a large PDF back into the
       // old single-response limit. Retry through bounded chunks when the bridge
       // explicitly reports that the inline response is too large.
       if (file.mimeType === GOOGLE_PDF_MIME && /pdf_size_limit|inline bridge limit/i.test(String((error as Error)?.message || error))) {
-        return this.downloadPdfInChunks(file.id);
+        return this.downloadPdfInChunks(file.id, Number(file.size));
       }
       throw error;
     }
   }
 
-  private async downloadPdfInChunks(fileId: string): Promise<Buffer> {
+  private async downloadPdfInChunks(fileId: string, expectedSize?: number): Promise<Buffer> {
     let totalBytes: number | undefined;
     let offset = 0;
     let pdf: Buffer | undefined;
 
     while (totalBytes === undefined || offset < totalBytes) {
-      const response = await this.request({ action: 'download_chunk', fileId, offset });
+      const response = await this.request({ action: 'download_chunk', fileId, offset, chunkBytes: PDF_CHUNK_BYTES });
       if (response.mimeType !== GOOGLE_PDF_MIME || typeof response.dataBase64 !== 'string') {
         throw new Error('Google Apps Script returned an invalid PDF chunk.');
       }
@@ -177,6 +216,9 @@ export class AppsScriptDriveAdapter implements CourseDriveSource {
       if (typeof responseTotalBytes !== 'number' || !Number.isSafeInteger(responseTotalBytes) || responseTotalBytes <= 0 ||
           responseTotalBytes > MAX_BRIDGE_PDF_BYTES || response.offset !== offset) {
         throw new Error('Google Apps Script returned invalid PDF chunk metadata.');
+      }
+      if (Number.isSafeInteger(expectedSize) && expectedSize! > 0 && responseTotalBytes !== expectedSize) {
+        throw new Error('The Drive PDF size changed after it was listed; sync it again.');
       }
       if (totalBytes === undefined) {
         totalBytes = responseTotalBytes;
@@ -189,8 +231,12 @@ export class AppsScriptDriveAdapter implements CourseDriveSource {
         throw new Error('Google Apps Script returned invalid PDF chunk metadata.');
       }
       const chunk = Buffer.from(response.dataBase64, 'base64');
-      const expectedBytes = Math.min(PDF_CHUNK_BYTES, totalBytes - offset);
-      if (chunk.length !== expectedBytes || chunk.length === 0) {
+      const remainingBytes = totalBytes - offset;
+      const expectedBytes = Math.min(PDF_CHUNK_BYTES, remainingBytes);
+      // Older deployed bridges ignore chunkBytes and return their fixed 4 MiB range.
+      if (chunk.length === 0 || chunk.length > Math.min(MAX_COMPATIBLE_PDF_CHUNK_BYTES, remainingBytes) ||
+          (typeof response.chunkBytes === 'number' && response.chunkBytes !== chunk.length) ||
+          (chunk.length < expectedBytes && offset + chunk.length < totalBytes)) {
         throw new Error('Google Apps Script returned an incomplete PDF chunk.');
       }
       chunk.copy(pdf!, offset);
@@ -198,6 +244,13 @@ export class AppsScriptDriveAdapter implements CourseDriveSource {
     }
 
     return this.validatePdf(pdf!);
+  }
+
+  private validateExpectedSize(pdf: Buffer, expectedSize: unknown): void {
+    const size = Number(expectedSize);
+    if (Number.isSafeInteger(size) && size > 0 && pdf.length !== size) {
+      throw new Error(`Downloaded PDF byte count mismatch (Drive lists ${size}, received ${pdf.length}).`);
+    }
   }
 
   private validatePdf(pdf: Buffer): Buffer {

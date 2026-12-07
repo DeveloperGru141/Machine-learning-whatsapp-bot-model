@@ -158,6 +158,18 @@ async function testAppsScriptDriveAdapter() {
   assert.deepEqual(downloadedLargePdf, largePdf, 'The Node adapter must reassemble bounded Apps Script chunks without corrupting PDF bytes.');
   assert.equal(chunkRequests.length, 3, 'A 10 MiB+ PDF should use bounded chunks instead of one oversized JSON response.');
   assert.deepEqual(chunkRequests.map((request) => request.offset), [0, 4 * 1024 * 1024, 8 * 1024 * 1024]);
+  assert(chunkRequests.every((request) => request.chunkBytes === 1024 * 1024),
+    'The Node adapter should request smaller chunks to reduce Apps Script response timeouts.');
+
+  const mismatchedSizeAdapter = new AppsScriptDriveAdapter({
+    endpoint: 'https://script.google.com/macros/s/deployment_123/exec',
+    token: 'bridge-test-secret',
+    folderId: 'department-folder-123',
+    fetchImpl: async () => Response.json({ ok: true, mimeType: GOOGLE_PDF_MIME, dataBase64: pdf.toString('base64') }),
+  });
+  await assert.rejects(mismatchedSizeAdapter.downloadPdf({
+    id: 'small_apps_script_pdf_123', mimeType: GOOGLE_PDF_MIME, size: pdf.length + 1,
+  }), /byte count mismatch/i, 'Truncated inline responses must be classified as download failures before PDF parsing.');
 
   const brokenChunkAdapter = new AppsScriptDriveAdapter({
     endpoint: 'https://script.google.com/macros/s/deployment_123/exec',
@@ -194,6 +206,34 @@ async function testAppsScriptDriveAdapter() {
   });
   assert.deepEqual(await retryingAdapter.listCoursePdfs(), []);
   assert.equal(networkAttempts, 2, 'A transient Apps Script network failure should retry once.');
+
+  let timeoutAttempts = 0;
+  const timeoutRetryingAdapter = new AppsScriptDriveAdapter({
+    endpoint: 'https://script.google.com/macros/s/deployment_123/exec',
+    token: 'bridge-test-secret',
+    folderId: 'department-folder-123',
+    fetchImpl: async () => {
+      timeoutAttempts++;
+      if (timeoutAttempts === 1) throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+      return Response.json({ ok: true, complete: true, files: [] });
+    },
+  });
+  assert.deepEqual(await timeoutRetryingAdapter.listCoursePdfs(), []);
+  assert.equal(timeoutAttempts, 2, 'An Apps Script timeout must retry the idempotent bridge request.');
+
+  let bridgeReadAttempts = 0;
+  const bridgeReadRetryingAdapter = new AppsScriptDriveAdapter({
+    endpoint: 'https://script.google.com/macros/s/deployment_123/exec',
+    token: 'bridge-test-secret',
+    folderId: 'department-folder-123',
+    fetchImpl: async () => {
+      bridgeReadAttempts++;
+      if (bridgeReadAttempts === 1) return Response.json({ ok: false, error: 'drive_read_failed' });
+      return Response.json({ ok: true, complete: true, files: [] });
+    },
+  });
+  assert.deepEqual(await bridgeReadRetryingAdapter.listCoursePdfs(), []);
+  assert.equal(bridgeReadAttempts, 2, 'A transient Drive byte-range read error must retry once before failing the file.');
 
   const rejectedAdapter = new AppsScriptDriveAdapter({
     endpoint: 'https://script.google.com/macros/s/deployment_123/exec',
@@ -363,17 +403,31 @@ function testAppsScriptBridgeErrorHandling() {
   const listed = chunkedBridge.listCourseFiles('department-folder-123');
   assert.equal(listed.files[0].id, 'large-course-file-123');
   assert.equal(cacheWrites[0].ttl, 3600, 'The verified file allow-list should use a short cache lifetime.');
-  const firstChunk = chunkedBridge.downloadCoursePdfChunk('department-folder-123', 'large-course-file-123', 0);
-  const secondChunk = chunkedBridge.downloadCoursePdfChunk('department-folder-123', 'large-course-file-123', 4 * 1024 * 1024);
-  assert.equal(firstChunk.totalBytes, largePdf.length);
-  assert.equal(firstChunk.offset, 0);
-  assert.equal(secondChunk.offset, 4 * 1024 * 1024);
-  assert.deepEqual(
-    Buffer.concat([Buffer.from(firstChunk.dataBase64, 'base64'), Buffer.from(secondChunk.dataBase64, 'base64')]),
-    largePdf,
-    'Large PDFs should be returned as exact Drive byte-range chunks.'
-  );
-  assert.equal(rangeRequests.filter(({ url }) => url.includes('?alt=media')).length, 2,
+  const invalidChunkSize = JSON.parse(chunkedBridge.doPost({
+    postData: { contents: JSON.stringify({
+      action: 'download_chunk', fileId: 'large-course-file-123', offset: 0, chunkBytes: 2 * 1024 * 1024,
+      token: 'bridge-test-secret', folderId: 'department-folder-123',
+    }) },
+  }).text);
+  assert.deepEqual(invalidChunkSize, { ok: false, error: 'invalid_file' },
+    'The Apps Script bridge must cap requested byte ranges at its configured per-response limit.');
+  const rangeChunks = [];
+  for (let offset = 0; offset < largePdf.length;) {
+    const chunk = JSON.parse(chunkedBridge.doPost({
+      postData: { contents: JSON.stringify({
+        action: 'download_chunk', fileId: 'large-course-file-123', offset, chunkBytes: 1024 * 1024,
+        token: 'bridge-test-secret', folderId: 'department-folder-123',
+      }) },
+    }).text);
+    assert.equal(chunk.totalBytes, largePdf.length);
+    assert.equal(chunk.offset, offset);
+    assert.equal(chunk.chunkBytes, Buffer.from(chunk.dataBase64, 'base64').length);
+    rangeChunks.push(Buffer.from(chunk.dataBase64, 'base64'));
+    offset += chunk.chunkBytes;
+  }
+  assert.deepEqual(Buffer.concat(rangeChunks), largePdf,
+    'Large PDFs should be returned as exact smaller Drive byte-range chunks.');
+  assert.equal(rangeRequests.filter(({ url }) => url.includes('?alt=media')).length, 5,
     'Each Apps Script chunk request should fetch only its requested Drive byte range.');
 
   const permissionBridge = loadAppsScriptBridge(
@@ -426,6 +480,30 @@ async function testOcrProcessSpawnRetry() {
   assert.equal(permanentAttempts, 1, 'Permanent OCR spawn failures should not be retried.');
 }
 
+async function testPdfParserDiagnostics() {
+  const { EventEmitter } = require('node:events');
+  const { PassThrough } = require('node:stream');
+  const { extractTextFromPdf } = await import('../dist/plugins/document-reader/document-plugin.js');
+  const diagnosticSpawn = () => {
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => undefined;
+    process.nextTick(() => {
+      child.stderr.end('Syntax Error: synthetic missing trailer dictionary');
+      child.stdout.end();
+      setImmediate(() => child.emit('close', 1));
+    });
+    return child;
+  };
+  await assert.rejects(
+    extractTextFromPdf(pdfBytes('malformed file'), { pdftotextSpawn: diagnosticSpawn }),
+    /The PDF could not be read by Poppler: Syntax Error: synthetic missing trailer dictionary/,
+    'PDF index failures should retain a short sanitized parser diagnostic for troubleshooting.'
+  );
+}
+
 async function main() {
   const [{ initDatabase, db }, { CourseMaterialService, isLikelyCourseDrillAnswer }, { createCourseMaterialsPlugin }, { GoogleDriveAdapter, GOOGLE_PDF_MIME }, { pluginRegistry }, { isStudyBuddyRequest, shouldSearchCourseMaterials }, { appendStudyReminder }, { planVoiceNoteReply, prepareVoiceNoteReply }, { styleAdapter }, { vectorStore }] = await Promise.all([
     import('../dist/memory/db.js'),
@@ -444,6 +522,7 @@ async function main() {
   await testGoogleDriveAdapter();
   await testAppsScriptDriveAdapter();
   await testOcrProcessSpawnRetry();
+  await testPdfParserDiagnostics();
   const { documentReaderPlugin } = await import('../dist/plugins/document-reader/document-plugin.js');
   await pluginRegistry.registerPlugin(documentReaderPlugin);
   const { webSearchPlugin } = await import('../dist/plugins/web-search/search-plugin.js');

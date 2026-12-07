@@ -22,6 +22,8 @@ export interface PdfExtractionLimits {
   ocrTimeoutMs?: number;
   /** Test seam for OCR output; production uses Poppler + Tesseract. */
   ocrPageExtractor?: (buffer: Buffer, pageNumber: number, timeoutMs: number) => Promise<string>;
+  /** Test seam for deterministic Poppler failure diagnostics. */
+  pdftotextSpawn?: typeof spawn;
 }
 
 const TRANSIENT_SPAWN_ERRORS = new Set(['EAGAIN', 'EMFILE', 'ENFILE', 'ENOMEM']);
@@ -150,6 +152,15 @@ function pageNeedsOcr(text: string): boolean {
   return clean.length < 30 || words.length < 3;
 }
 
+function cleanPdfParserDiagnostic(buffer: Buffer): string {
+  return buffer.toString('utf8')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+    .slice(0, 360);
+}
+
 /** Extracts page text with Poppler and uses bounded Tesseract OCR on sparse/scanned pages. */
 export async function extractTextFromPdf(buffer: Buffer, limits: PdfExtractionLimits = {}): Promise<string> {
   const header = buffer.subarray(0, Math.min(buffer.length, 1024)).toString('latin1');
@@ -166,18 +177,20 @@ export async function extractTextFromPdf(buffer: Buffer, limits: PdfExtractionLi
 
   const extraction = await new Promise<{ output: Buffer; outputLimitReached: boolean }>((resolve, reject) => {
     const runUnprivileged = typeof process.getuid === 'function' && process.getuid() === 0;
-    const child = spawn(
+    const child = (limits.pdftotextSpawn || spawn)(
       'pdftotext',
       ['-layout', '-enc', 'UTF-8', '-f', '1', '-l', String(maxPages), '-', '-'],
       {
-        stdio: ['pipe', 'pipe', 'ignore'],
+        stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
         env: { PATH: process.env.PATH || '/usr/bin:/bin', LANG: 'C.UTF-8', HOME: '/tmp', TMPDIR: '/tmp' },
         ...(runUnprivileged ? { uid: 65534, gid: 65534 } : {}),
       }
     );
     const chunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
     let outputBytes = 0;
+    let stderrBytes = 0;
     let outputLimitReached = false;
     let timedOut = false;
     let settled = false;
@@ -206,6 +219,13 @@ export async function extractTextFromPdf(buffer: Buffer, limits: PdfExtractionLi
         child.kill('SIGKILL');
       }
     });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      const remaining = 2048 - stderrBytes;
+      if (remaining <= 0) return;
+      const boundedChunk = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+      stderrChunks.push(boundedChunk);
+      stderrBytes += boundedChunk.length;
+    });
     // Poppler may close stdin after an early parse error or when the output cap is reached.
     child.stdin.on('error', () => {});
     child.on('error', (err: NodeJS.ErrnoException) => {
@@ -221,7 +241,10 @@ export async function extractTextFromPdf(buffer: Buffer, limits: PdfExtractionLi
         return;
       }
       if (code !== 0 && !outputLimitReached) {
-        finish(new Error('The PDF could not be read. It may be damaged or password-protected.'));
+        const diagnostic = cleanPdfParserDiagnostic(Buffer.concat(stderrChunks, stderrBytes));
+        finish(new Error(diagnostic
+          ? `The PDF could not be read by Poppler: ${diagnostic}`
+          : 'The PDF could not be read. It may be damaged or password-protected.'));
         return;
       }
       finish(undefined, Buffer.concat(chunks, outputBytes));

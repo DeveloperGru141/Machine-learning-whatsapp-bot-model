@@ -7,7 +7,7 @@ const MAX_FOLDERS = 500;
 const MAX_SCANNED_ITEMS = 5000;
 const MAX_PDF_BYTES = 75 * 1024 * 1024;
 const MAX_INLINE_PDF_BYTES = 10 * 1024 * 1024;
-const MAX_PDF_CHUNK_BYTES = 4 * 1024 * 1024;
+const MAX_PDF_CHUNK_BYTES = 1 * 1024 * 1024;
 const COURSE_FILE_CACHE_SECONDS = 3600;
 
 /** Run once from the Apps Script editor after replacing COURSE_FOLDER_ID. */
@@ -72,10 +72,12 @@ function doPost(event) {
     }
     if (request.action === 'download_chunk') {
       if (typeof request.fileId !== 'string' || !/^[A-Za-z0-9_-]{5,200}$/.test(request.fileId) ||
-          !Number.isSafeInteger(request.offset) || request.offset < 0) {
+          !Number.isSafeInteger(request.offset) || request.offset < 0 ||
+          (request.chunkBytes !== undefined && (!Number.isSafeInteger(request.chunkBytes) ||
+            request.chunkBytes < 1 || request.chunkBytes > MAX_PDF_CHUNK_BYTES))) {
         return jsonOutput({ ok: false, error: 'invalid_file' });
       }
-      return jsonOutput({ ok: true, ...downloadCoursePdfChunk(folderId, request.fileId, request.offset) });
+      return jsonOutput({ ok: true, ...downloadCoursePdfChunk(folderId, request.fileId, request.offset, request.chunkBytes) });
     }
     return jsonOutput({ ok: false, error: 'unsupported_action' });
   } catch (error) {
@@ -185,7 +187,7 @@ function downloadCoursePdf(rootFolderId, fileId) {
   };
 }
 
-function downloadCoursePdfChunk(rootFolderId, fileId, offset) {
+function downloadCoursePdfChunk(rootFolderId, fileId, offset, requestedChunkBytes) {
   const file = getCourseFile(rootFolderId, fileId);
   let originalMimeType;
   let size;
@@ -201,7 +203,10 @@ function downloadCoursePdfChunk(rootFolderId, fileId, offset) {
   }
   if (offset >= size) throw new Error('invalid_file');
 
-  const end = Math.min(offset + MAX_PDF_CHUNK_BYTES, size) - 1;
+  const chunkBytes = Number.isSafeInteger(requestedChunkBytes) && requestedChunkBytes > 0
+    ? Math.min(requestedChunkBytes, MAX_PDF_CHUNK_BYTES)
+    : MAX_PDF_CHUNK_BYTES;
+  const end = Math.min(offset + chunkBytes, size) - 1;
   let response;
   try {
     response = UrlFetchApp.fetch(
@@ -228,6 +233,7 @@ function downloadCoursePdfChunk(rootFolderId, fileId, offset) {
     mimeType: DRIVE_PDF_MIME,
     totalBytes: size,
     offset: offset,
+    chunkBytes: chunk.length,
     dataBase64: Utilities.base64Encode(chunk),
   };
 }

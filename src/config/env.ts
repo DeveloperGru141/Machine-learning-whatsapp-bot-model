@@ -152,7 +152,7 @@ export const config = {
     credentialsFile: process.env.GOOGLE_DRIVE_CREDENTIALS_FILE || '/etc/secrets/google-drive-service-account.json',
     appsScriptUrl: process.env.GOOGLE_DRIVE_APPS_SCRIPT_URL || '',
     appsScriptToken: process.env.GOOGLE_DRIVE_APPS_SCRIPT_TOKEN || '',
-    syncIntervalMinutes: Math.min(1440, Math.max(15, Number(process.env.GOOGLE_DRIVE_SYNC_INTERVAL_MINUTES || 360) || 360)),
+    syncIntervalMinutes: Math.min(1440, Math.max(15, Number(process.env.GOOGLE_DRIVE_SYNC_INTERVAL_MINUTES || 60) || 60)),
   },
 };
 
