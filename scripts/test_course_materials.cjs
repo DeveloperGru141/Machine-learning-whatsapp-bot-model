@@ -472,10 +472,17 @@ async function main() {
   const topicFollowUp = buildCourseConversationContext('What topics are under the course?', [initialTopicQuestion]);
   assert.equal(topicFollowUp.shouldSearch, true, 'Topic-list follow-ups should inherit the active course scope.');
   assert.match(topicFollowUp.query, /IFT 201/i);
+  const pdfListFollowUp = buildCourseConversationContext('List the PDFs under it', [initialTopicQuestion]);
+  assert.equal(pdfListFollowUp.shouldSearch, true, 'A PDF-list follow-up should inherit the active course scope.');
+  const pdfListFollowUpTools = await pluginRegistry.getRelevantToolDefinitions('List the PDFs under it', false, ownerContext.chatJid, pdfListFollowUp);
+  assert(pdfListFollowUpTools.some((tool) => tool.function.name === 'list_course_pdfs'),
+    'A follow-up asking to list PDFs must expose the course inventory tool.');
   const scopedSearchArgs = applyCourseScopeToToolArguments('search_course_materials', { query: 'What topics are under the course?' }, topicFollowUp);
   assert.match(scopedSearchArgs.query, /IFT 201/i, 'Search calls must retain the active course when the model omits it.');
   const scopedListArgs = applyCourseScopeToToolArguments('list_course_pdfs', {}, topicFollowUp);
   assert.equal(scopedListArgs.course_or_folder, 'IFT 201', 'Course listing calls must be scoped from conversation context.');
+  const modelNamedScopedListArgs = applyCourseScopeToToolArguments('list_course_pdfs', { course_name: 'UIL IFT 201' }, pdfListFollowUp);
+  assert.equal(modelNamedScopedListArgs.course_name, 'UIL IFT 201', 'Model course_name scope must be preserved and accepted as a list alias.');
   const topicTools = await pluginRegistry.getRelevantToolDefinitions(initialTopicQuestion, false, undefined, initialTopicContext);
   const topicToolNames = topicTools.map((tool) => tool.function.name);
   assert(topicToolNames.includes('search_course_materials'), 'Course-topic questions should expose indexed search.');
@@ -527,6 +534,8 @@ async function main() {
   assert.doesNotMatch(scopedList.message, /IFT 206/);
   const scopedListAlias = await listTool.execute({ folder: 'IFT 201' }, ownerContext);
   assert.equal(scopedListAlias.data.count, 1, 'The folder argument alias should retain course scope.');
+  const scopedCourseNameAlias = await listTool.execute({ course_name: 'UIL IFT 201' }, ownerContext);
+  assert.equal(scopedCourseNameAlias.data.count, 1, 'The course_name argument alias must list the requested course PDFs.');
   const summaryTool = plugin.tools.find((tool) => tool.name === 'summarize_course_pdf');
   const summaryResult = await summaryTool.execute({ file_name: fileA.name }, ownerContext);
   assert.equal(summaryResult.success, true);

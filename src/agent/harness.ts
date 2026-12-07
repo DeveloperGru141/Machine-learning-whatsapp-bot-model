@@ -100,7 +100,7 @@ export function extractInlineToolCalls(rawContent: string): {
       return;
     }
 
-    const fnName =
+    let fnName =
       typeof parsed.name === 'string'
         ? parsed.name
         : typeof parsed.function === 'string'
@@ -122,6 +122,28 @@ export function extractInlineToolCalls(rawContent: string): {
       parsed.params ??
       parsed.function?.arguments ??
       undefined;
+
+    // Some fallback models emit a tool.exec envelope instead of the tool name
+    // selected from the advertised definitions, e.g. {tool, parameters}.
+    // Unwrap only explicit tool-execution envelopes; ordinary tool names and
+    // user-facing JSON remain subject to the normal allowed-tool checks.
+    if (/^(?:tool[._-]?exec|execute[._-]?tool|tool[._-]?call)$/i.test(fnName)
+      && rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+      const envelope = rawArgs as Record<string, any>;
+      const actualToolName = [envelope.tool, envelope.tool_name, envelope.name, envelope.function]
+        .find((value) => typeof value === 'string' && value.trim());
+      if (typeof actualToolName === 'string') {
+        fnName = actualToolName;
+        const nestedArgs = envelope.arguments ?? envelope.args ?? envelope.parameters ?? envelope.params;
+        if (nestedArgs !== undefined) {
+          rawArgs = nestedArgs;
+        } else {
+          const unwrappedArgs: Record<string, unknown> = { ...envelope };
+          for (const key of ['tool', 'tool_name', 'name', 'function', 'id', 'type']) delete unwrappedArgs[key];
+          rawArgs = unwrappedArgs;
+        }
+      }
+    }
 
     if (rawArgs === undefined) {
       const rest: Record<string, any> = { ...parsed };

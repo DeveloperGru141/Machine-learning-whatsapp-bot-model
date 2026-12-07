@@ -15,7 +15,7 @@ function response(content, finishReason = 'stop', toolCalls) {
 }
 
 async function testHarnessContinuations() {
-  const [{ AgentHarness, boundToolOutput }, { llmClient, groqClients }, { contextManager, truncatePreservingEnds }, { pluginRegistry }, { analyticsEngine }, { db, initDatabase }] = await Promise.all([
+  const [{ AgentHarness, boundToolOutput, extractInlineToolCalls }, { llmClient, groqClients }, { contextManager, truncatePreservingEnds }, { pluginRegistry }, { analyticsEngine }, { db, initDatabase }] = await Promise.all([
     import('../dist/agent/harness.js'),
     import('../dist/agent/llm-client.js'),
     import('../dist/core/context-manager.js'),
@@ -26,6 +26,16 @@ async function testHarnessContinuations() {
 
   const harness = new AgentHarness();
   await initDatabase();
+  const wrappedListCall = extractInlineToolCalls(JSON.stringify({
+    name: 'tool.exec',
+    arguments: {
+      tool: 'list_course_pdfs',
+      parameters: { course_name: 'UIL IFT 201' },
+    },
+  }));
+  assert.equal(wrappedListCall.toolCalls.length, 1, 'The harness must unwrap nested tool.exec calls emitted by fallback models.');
+  assert.equal(wrappedListCall.toolCalls[0].function.name, 'list_course_pdfs');
+  assert.deepEqual(JSON.parse(wrappedListCall.toolCalls[0].function.arguments), { course_name: 'UIL IFT 201' });
   const originalChatCompletion = llmClient.chatCompletion;
   const originalBuildContext = contextManager.buildManagedContext;
   const originalRelevantTools = pluginRegistry.getRelevantToolDefinitions;
@@ -114,6 +124,31 @@ async function testHarnessContinuations() {
     assert(exposedCourseToolNames.includes('search_course_materials'), 'A course-topic question mentioning “today” must keep indexed search exposed.');
     assert(exposedCourseToolNames.includes('list_course_pdfs'), 'A course-topic question must keep the scoped PDF inventory available.');
     assert(!exposedCourseToolNames.includes('web_search'), 'A generic temporal word must not force web-only routing for course questions.');
+
+    calls.length = 0;
+    const dispatchedCourseListArgs = [];
+    const wrappedListResponses = [
+      response(JSON.stringify({
+        name: 'tool.exec',
+        arguments: { tool: 'list_course_pdfs', parameters: { course_name: 'UIL IFT 201' } },
+      })),
+      response('The indexed course PDFs are listed here.'),
+    ];
+    pluginRegistry.executeTool = async (name, args) => {
+      assert.equal(name, 'list_course_pdfs');
+      dispatchedCourseListArgs.push(args);
+      return { success: true, message: 'Indexed PDFs matching "UIL IFT 201" (1): Lecture 01.pdf' };
+    };
+    llmClient.chatCompletion = async (params) => {
+      calls.push(params);
+      const next = wrappedListResponses.shift();
+      assert(next, 'Wrapped course listing should synthesize exactly one final answer.');
+      return next;
+    };
+    await harness.handleMessage(courseTopicQuestion, context);
+    assert.equal(dispatchedCourseListArgs.length, 1, 'An exposed wrapped list request must execute.');
+    assert.deepEqual(dispatchedCourseListArgs[0], { course_name: 'UIL IFT 201' });
+    assert.match(replies.pop(), /indexed course PDFs/i);
 
     calls.length = 0;
     pluginRegistry.getRelevantToolDefinitions = async () => [{ function: { name: 'simulated_tool', parameters: { type: 'object', properties: {} } } }];

@@ -58,7 +58,8 @@ export function applyCourseScopeToToolArguments(
 
   if (toolName === 'list_course_pdfs'
     && typeof toolArgs.course_or_folder !== 'string'
-    && typeof toolArgs.folder !== 'string') {
+    && typeof toolArgs.folder !== 'string'
+    && typeof toolArgs.course_name !== 'string') {
     return { ...toolArgs, course_or_folder: scope };
   }
   return toolArgs;

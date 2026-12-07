@@ -212,9 +212,12 @@ export class PluginRegistry {
       && /\b(?:list|show|what|which|next|check|find|summari[sz]e|pdfs?|files?|notes?)\b/.test(text);
     const asksCourseList = /\b(?:list|show|what|which|available)\b/.test(text)
       && /\b(?:course pdfs?|course materials?|lecture notes?|handouts?|folder)\b/.test(routingText);
+    const asksScopedFileList = hasActiveCourse
+      && /\b(?:list|show|pull(?:\s+up)?|find|check|what|which)\b/.test(text)
+      && /\b(?:pdfs?|files?|documents?|notes?|handouts?)\b/.test(text);
     const asksCourseOutline = /\b(?:topics?|outline|units?|chapters?|contents?|covered|syllabus)\b/.test(text)
       && (hasActiveCourse || /\b[A-Z]{2,6}[\s_-]?\d{2,4}\b/i.test(userMessage));
-    if (asksCourseList || asksCourseOutline || folderAction || (summaryIntent && courseConversation?.isFollowUp)) {
+    if (asksCourseList || asksScopedFileList || asksCourseOutline || folderAction || (summaryIntent && courseConversation?.isFollowUp)) {
       selected.add('list_course_pdfs');
     }
     if (/\b(?:send|share|give|attach|provide|drop|forward)\b/.test(text)

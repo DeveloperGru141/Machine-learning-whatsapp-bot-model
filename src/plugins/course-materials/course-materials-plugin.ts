@@ -69,11 +69,12 @@ export function createCourseMaterialsPlugin(
         properties: {
           course_or_folder: { type: 'string', minLength: 2, maxLength: 180, description: 'Optional course code or folder name, such as IFT 201 or UIL-IFT 201.' },
           folder: { type: 'string', minLength: 2, maxLength: 180, description: 'Alias for course_or_folder.' },
+          course_name: { type: 'string', minLength: 2, maxLength: 180, description: 'Alias for course_or_folder used by some model tool-call formats.' },
         },
       },
-      execute: async (args: { course_or_folder?: string; folder?: string }): Promise<ToolResult> => {
-        const scope = typeof args.course_or_folder === 'string' ? args.course_or_folder.trim()
-          : typeof args.folder === 'string' ? args.folder.trim() : '';
+      execute: async (args: { course_or_folder?: string; folder?: string; course_name?: string }): Promise<ToolResult> => {
+        const scope = [args.course_or_folder, args.folder, args.course_name]
+          .find((value) => typeof value === 'string' && value.trim())?.trim() || '';
         const files = await service.listDocuments(scope || undefined);
         return files.length
           ? { success: true, message: `${scope ? `Indexed PDFs matching "${scope}"` : 'Indexed course PDFs'} (${files.length}):\n${files.map((file) => `- ${file.coursePath ? `${file.coursePath} / ` : ''}${file.name}`).join('\n')}`, data: { count: files.length, courseOrFolder: scope || null } }
