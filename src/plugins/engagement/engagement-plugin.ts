@@ -125,7 +125,7 @@ export class EngagementPlugin implements IPlugin {
   private async makeStudyCheckIn(record: StudyCheckInRecord): Promise<{ text: string; source?: Awaited<ReturnType<typeof courseMaterialService.getRandomStudySource>> }> {
     const shouldQuiz = Math.random() < 0.75;
     if (shouldQuiz) {
-      const source = await courseMaterialService.getRandomStudySource(record.fileName);
+      const source = await courseMaterialService.getRandomStudySource(record.coursePath || record.fileName);
       if (source) {
         const question = await this.createStudyQuestion(source);
         const pages = source.pageStart === source.pageEnd ? `p. ${source.pageStart}` : `pp. ${source.pageStart}-${source.pageEnd}`;

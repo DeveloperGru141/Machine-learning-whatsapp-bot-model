@@ -47,13 +47,23 @@ export function createCourseMaterialsPlugin(
     },
     {
       name: 'list_course_pdfs',
-      description: 'Lists the currently indexed departmental PDF course materials by filename. Use when a student asks which course PDFs or notes are available.',
-      parameters: { type: 'object', properties: {} },
-      execute: async (): Promise<ToolResult> => {
-        const files = await service.listDocuments();
+      description: 'Lists indexed departmental PDFs. Pass course_or_folder to restrict results to that course folder or course code; do not claim files are present unless they appear in this result.',
+      parameters: {
+        type: 'object',
+        properties: {
+          course_or_folder: { type: 'string', minLength: 2, maxLength: 180, description: 'Optional course code or folder name, such as IFT 201 or UIL-IFT 201.' },
+          folder: { type: 'string', minLength: 2, maxLength: 180, description: 'Alias for course_or_folder.' },
+        },
+      },
+      execute: async (args: { course_or_folder?: string; folder?: string }): Promise<ToolResult> => {
+        const scope = typeof args.course_or_folder === 'string' ? args.course_or_folder.trim()
+          : typeof args.folder === 'string' ? args.folder.trim() : '';
+        const files = await service.listDocuments(scope || undefined);
         return files.length
-          ? { success: true, message: `Indexed course PDFs (${files.length}):\n${files.map((file) => `- ${file.coursePath ? `${file.coursePath} / ` : ''}${file.name}`).join('\n')}`, data: { count: files.length } }
-          : { success: true, message: 'No course PDFs have been indexed yet. The Google Drive adapter may need its folder and service-account credentials configured.', data: { count: 0 } };
+          ? { success: true, message: `${scope ? `Indexed PDFs matching "${scope}"` : 'Indexed course PDFs'} (${files.length}):\n${files.map((file) => `- ${file.coursePath ? `${file.coursePath} / ` : ''}${file.name}`).join('\n')}`, data: { count: files.length, courseOrFolder: scope || null } }
+          : { success: true, message: scope
+            ? `No indexed course PDFs match "${scope}". I have not verified that folder's contents.`
+            : 'No course PDFs have been indexed yet. The Google Drive adapter may need its folder and service-account credentials configured.', data: { count: 0, courseOrFolder: scope || null } };
       },
     },
     {
@@ -83,20 +93,31 @@ export function createCourseMaterialsPlugin(
     },
     {
       name: 'summarize_course_pdf',
-      description: 'Builds source material from an indexed departmental PDF so you can explain the document in plain, easy-to-assimilate language with filename and page citations.',
+      description: 'Builds source material from an indexed departmental PDF. Identify it by filename/title or course_folder; if a folder contains multiple PDFs, list them and ask which file to summarize.',
       parameters: {
         type: 'object',
         properties: {
-          file_name: { type: 'string', minLength: 2, maxLength: 180, description: 'Name or distinctive title of the indexed course PDF to summarize.' },
+          file_name: { type: 'string', minLength: 2, maxLength: 180, description: 'Name, distinctive title, or full course path of the indexed PDF to summarize.' },
+          course_folder: { type: 'string', minLength: 2, maxLength: 180, description: 'Course code or folder name that narrows the PDF to summarize.' },
         },
-        required: ['file_name'],
       },
-      execute: async (args: { file_name?: string }): Promise<ToolResult> => {
-        if (typeof args.file_name !== 'string' || args.file_name.trim().length < 2) {
-          return { success: false, message: 'Please name the course PDF you want summarized.' };
+      execute: async (args: { file_name?: string; course_folder?: string }): Promise<ToolResult> => {
+        let requestedFile = typeof args.file_name === 'string' ? args.file_name.trim() : '';
+        const courseFolder = typeof args.course_folder === 'string' ? args.course_folder.trim() : '';
+        if (!requestedFile && courseFolder) {
+          const files = await service.listDocuments(courseFolder);
+          if (files.length === 0) return { success: false, message: `No indexed PDFs match the course folder "${courseFolder}".` };
+          if (files.length > 1) {
+            const choices = files.slice(0, 12).map((file) => `${file.coursePath ? `${file.coursePath} / ` : ''}${file.name}`);
+            return { success: false, message: `That course folder has multiple indexed PDFs. Ask which one to summarize: ${choices.join('; ')}` };
+          }
+          requestedFile = `${files[0].coursePath ? `${files[0].coursePath} / ` : ''}${files[0].name}`;
         }
-        const result = await service.getSummarySource(args.file_name.trim());
-        if (result.kind === 'missing') return { success: false, message: `I couldn't find an indexed course PDF matching "${args.file_name.trim()}".` };
+        if (requestedFile.length < 2) {
+          return { success: false, message: 'Please name the course PDF or course folder you want summarized.' };
+        }
+        const result = await service.getSummarySource(requestedFile);
+        if (result.kind === 'missing') return { success: false, message: `I couldn't find an indexed course PDF matching "${requestedFile}".` };
         if (result.kind === 'ambiguous') return { success: false, message: `Several course PDFs match. Please choose one: ${result.names.join('; ')}` };
         const source = result.source;
         const pageLabel = source.pageStart === source.pageEnd ? `page ${source.pageStart}` : `pages ${source.pageStart}-${source.pageEnd}`;

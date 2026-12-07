@@ -230,6 +230,31 @@ function testAppsScriptBridgeErrorHandling() {
   }).text);
   assert.equal(success.ok, true, 'A valid in-folder PDF should still download through the bridge.');
   assert.equal(Buffer.from(success.dataBase64, 'base64').toString(), '%PDF-1.4 test');
+
+  const quotaBridge = loadAppsScriptBridge(() => ({
+    getParents: () => appsScriptIterator([rootFolder]),
+    getMimeType: () => 'application/pdf',
+    getBlob: () => { throw new Error('Service invoked too many times for one day: drive.'); },
+  }));
+  const quotaFailure = JSON.parse(quotaBridge.doPost({
+    postData: { contents: JSON.stringify({
+      action: 'download', fileId: 'valid-looking-file-id', token: 'bridge-test-secret', folderId: 'department-folder-123',
+    }) },
+  }).text);
+  assert.deepEqual(quotaFailure, { ok: false, error: 'drive_quota' },
+    'Apps Script should classify Drive quota failures instead of reporting an opaque request_failed result.');
+  const readFailureBridge = loadAppsScriptBridge(() => ({
+    getParents: () => appsScriptIterator([rootFolder]),
+    getMimeType: () => 'application/pdf',
+    getBlob: () => { throw new Error('Drive backend temporarily unavailable.'); },
+  }));
+  const readFailure = JSON.parse(readFailureBridge.doPost({
+    postData: { contents: JSON.stringify({
+      action: 'download', fileId: 'valid-looking-file-id', token: 'bridge-test-secret', folderId: 'department-folder-123',
+    }) },
+  }).text);
+  assert.deepEqual(readFailure, { ok: false, error: 'drive_read_failed' },
+    'Apps Script should report the failed download stage so future missing-file sync errors are diagnosable.');
 }
 
 async function testOcrProcessSpawnRetry() {
@@ -266,7 +291,7 @@ async function testOcrProcessSpawnRetry() {
 }
 
 async function main() {
-  const [{ initDatabase, db }, { CourseMaterialService, isLikelyCourseDrillAnswer }, { createCourseMaterialsPlugin }, { GoogleDriveAdapter, GOOGLE_PDF_MIME }, { pluginRegistry }, { isStudyBuddyRequest, shouldSearchCourseMaterials }, { appendStudyReminder }, { planVoiceNoteReply, prepareVoiceNoteReply }, { styleAdapter }] = await Promise.all([
+  const [{ initDatabase, db }, { CourseMaterialService, isLikelyCourseDrillAnswer }, { createCourseMaterialsPlugin }, { GoogleDriveAdapter, GOOGLE_PDF_MIME }, { pluginRegistry }, { isStudyBuddyRequest, shouldSearchCourseMaterials }, { appendStudyReminder }, { planVoiceNoteReply, prepareVoiceNoteReply }, { styleAdapter }, { vectorStore }] = await Promise.all([
     import('../dist/memory/db.js'),
     import('../dist/plugins/course-materials/course-material-service.js'),
     import('../dist/plugins/course-materials/course-materials-plugin.js'),
@@ -276,6 +301,7 @@ async function main() {
     import('../dist/agent/study-reminder.js'),
     import('../dist/core/voice-note-policy.js'),
     import('../dist/learning/style-adapter.js'),
+    import('../dist/learning/vector-store.js'),
   ]);
   await initDatabase();
   testAppsScriptBridgeErrorHandling();
@@ -344,6 +370,8 @@ async function main() {
     'A topic match from another course must not leak into a code-specific search.');
   assert.equal((await service.search('IFT 201', 4))[0].fileId, fileC.id,
     'A course-code-only query should still surface indexed material from that course folder.');
+  assert.deepEqual((await service.listDocuments('IFT 201')).map((file) => file.fileId), [fileC.id],
+    'Folder scope lookup should match the indexed course path and exclude adjacent courses.');
   assert.equal((await service.resolveDocument(fileA.name)).kind, 'found');
   assert.equal((await service.resolveDocument(`IFT 201 / ${fileC.name}`)).kind, 'found',
     'A PDF can be resolved by its folder path plus filename even when the filename has no course code.');
@@ -356,6 +384,9 @@ async function main() {
   assert.match(summarySource.source.text, /Page 2/);
   const randomStudySource = await service.getRandomStudySource();
   assert.equal(randomStudySource.name, fileA.name, 'The injected random source should make drill selection testable and repeatable.');
+  const courseScopedStudySource = await service.getRandomStudySource('IFT 201');
+  assert.equal(courseScopedStudySource.fileId, fileC.id,
+    'A course-scoped drill should choose from that course folder rather than an unrelated PDF.');
   await service.setPendingStudyDrill(`drill-test-${suffix}`, randomStudySource);
   assert.equal((await service.getPendingStudyDrill(`drill-test-${suffix}`)).fileName, fileA.name);
   assert.equal(await service.getPendingStudyDrill(`drill-test-${suffix}`, Date.now() + 25 * 60 * 60 * 1000), null,
@@ -427,15 +458,51 @@ async function main() {
   assert((await namesFor('Quiz me with a random CSC 301 exam question')).includes('start_course_drill'));
   assert((await namesFor('Show the Drive course PDF sync status and downloaded files')).includes('course_pdf_sync_status'));
   const ownerContext = { senderJid: '2348108574293@s.whatsapp.net', senderName: 'Ademola', chatJid: `course-test-${suffix}@s.whatsapp.net`, isGroup: false, sock: { sendMessage: async () => ({ key: { id: 'ack-pdf' } }) } };
+  const { buildCourseConversationContext } = await import('../dist/agent/course-context.js');
+  const followUp = buildCourseConversationContext('Summarize from its page one', [
+    'Let us study IFT 201 and start with startups.',
+    'All of these PDFs are under the UIL-IFT 201 folder.',
+  ]);
+  assert.equal(followUp.shouldSearch, true);
+  assert.equal(followUp.activeCourseCode, 'IFT 201');
+  assert((await service.search(followUp.query, 4)).some((result) => result.fileId === fileC.id),
+    'A short follow-up should retrieve the matching PDF using its recent course code and topic.');
+  const followUpNames = (await pluginRegistry.getRelevantToolDefinitions('Summarize from its page one', false, ownerContext.chatJid, followUp))
+    .map((tool) => tool.function.name);
+  assert(followUpNames.includes('search_course_materials'), 'Course follow-ups should keep indexed search exposed.');
+  assert(followUpNames.includes('summarize_course_pdf'), 'A short summary follow-up should expose the course summary action.');
+  assert(followUpNames.includes('list_course_pdfs'), 'A short summary follow-up should expose course file lookup for resolution.');
+  const folderFollowUp = buildCourseConversationContext('Check the next PDF in the folder and summarize it', [
+    'We are working on IFT 201.',
+    'All these PDFs are under the UIL-IFT 201 folder.',
+  ]);
+  const folderFollowUpNames = (await pluginRegistry.getRelevantToolDefinitions('Check the next PDF in the folder and summarize it', false, ownerContext.chatJid, folderFollowUp))
+    .map((tool) => tool.function.name);
+  assert(folderFollowUpNames.includes('list_course_pdfs'), 'Folder follow-ups should expose a folder-scoped listing.');
+  assert(folderFollowUpNames.includes('summarize_course_pdf'), 'Folder follow-ups requesting a summary should expose the summary tool.');
+  assert.equal(buildCourseConversationContext('Thanks', ['We are studying IFT 201.']).shouldSearch, false,
+    'Generic acknowledgements should not pull course evidence just because a course was discussed earlier.');
+  assert.equal(pluginRegistry.resolveAlias('tool.list_course_pdfs'), 'list_course_pdfs');
+  assert.equal(pluginRegistry.resolveAlias('tool:list_course_pdfs'), 'list_course_pdfs');
   const searchTool = plugin.tools.find((tool) => tool.name === 'search_course_materials');
   const searchResult = await searchTool.execute({ query: 'what does binary search do' }, ownerContext);
   assert.equal(searchResult.success, true);
   assert.match(searchResult.message, /page 1/i);
+  const listTool = plugin.tools.find((tool) => tool.name === 'list_course_pdfs');
+  const scopedList = await listTool.execute({ course_or_folder: 'IFT 201' }, ownerContext);
+  assert.equal(scopedList.data.count, 1);
+  assert.match(scopedList.message, /IFT 201/i);
+  assert.doesNotMatch(scopedList.message, /IFT 206/);
+  const scopedListAlias = await listTool.execute({ folder: 'IFT 201' }, ownerContext);
+  assert.equal(scopedListAlias.data.count, 1, 'The folder argument alias should retain course scope.');
   const summaryTool = plugin.tools.find((tool) => tool.name === 'summarize_course_pdf');
   const summaryResult = await summaryTool.execute({ file_name: fileA.name }, ownerContext);
   assert.equal(summaryResult.success, true);
   assert.match(summaryResult.message, /plain language/i);
   assert.match(summaryResult.data, /Page 1/);
+  const scopedSummary = await summaryTool.execute({ course_folder: 'IFT 201' }, ownerContext);
+  assert.equal(scopedSummary.success, true, 'A one-file course folder can be summarized without repeating its filename.');
+  assert.match(scopedSummary.data, /IFT 201/);
   const drillTool = plugin.tools.find((tool) => tool.name === 'start_course_drill');
   const drillResult = await drillTool.execute({ course_or_pdf: fileA.name }, ownerContext);
   assert.equal(drillResult.success, true);
@@ -529,6 +596,32 @@ async function main() {
   await db.prepare('DELETE FROM course_documents WHERE drive_file_id LIKE ?').run(`course_%_${suffix}`);
   await db.prepare('DELETE FROM course_sync_file_status WHERE drive_file_id LIKE ?').run(`course_%_${suffix}`);
   await db.prepare('DELETE FROM course_study_drill_sessions WHERE chat_jid LIKE ?').run(`course-test-${suffix}%`);
+  const coveragePaddingId = `coverage_padding_${suffix}`;
+  const coverageTargetId = `coverage_target_${suffix}`;
+  await db.prepare(`INSERT INTO course_documents
+    (drive_file_id, name, course_path, mime_type, chunk_count, indexed_at)
+    VALUES (?, ?, '', ?, 8001, ?)`)
+    .run(coveragePaddingId, `AAA Search Coverage Padding ${suffix}.pdf`, GOOGLE_PDF_MIME, Date.now());
+  await db.prepare(`INSERT INTO course_documents
+    (drive_file_id, name, course_path, mime_type, chunk_count, indexed_at)
+    VALUES (?, ?, 'Coverage Course', ?, 1, ?)`)
+    .run(coverageTargetId, `ZZZ Coverage Target ${suffix}.pdf`, GOOGLE_PDF_MIME, Date.now());
+  const paddingEmbedding = Buffer.from(vectorStore.embed('padding segment')).toString('base64');
+  for (let offset = 0; offset < 8001; offset += 100) {
+    const batch = Array.from({ length: Math.min(100, 8001 - offset) }, (_, index) => offset + index);
+    const placeholders = batch.map(() => '(?, ?, 1, 1, ?, ?)').join(', ');
+    const values = batch.flatMap((chunkIndex) => [coveragePaddingId, chunkIndex, `Padding filler chunk ${chunkIndex}.`, paddingEmbedding]);
+    await db.prepare(`INSERT INTO course_document_chunks (drive_file_id, chunk_index, page_start, page_end, text, embedding) VALUES ${placeholders}`).run(...values);
+  }
+  const targetEmbedding = Buffer.from(vectorStore.embed('rare coverage needletoken')).toString('base64');
+  await db.prepare(`INSERT INTO course_document_chunks (drive_file_id, chunk_index, page_start, page_end, text, embedding)
+    VALUES (?, 0, 1, 1, ?, ?)`)
+    .run(coverageTargetId, 'Rare coverage needletoken is explained in this indexed section.', targetEmbedding);
+  const coverageResults = await service.search('needletoken course coverage', 4);
+  assert(coverageResults.some((result) => result.fileId === coverageTargetId),
+    'Search must reach matching chunks after 8,000 earlier alphabetical chunks.');
+  await db.prepare('DELETE FROM course_document_chunks WHERE drive_file_id IN (?, ?)').run(coveragePaddingId, coverageTargetId);
+  await db.prepare('DELETE FROM course_documents WHERE drive_file_id IN (?, ?)').run(coveragePaddingId, coverageTargetId);
   await pluginRegistry.unregisterPlugin('DocumentReader');
   await pluginRegistry.unregisterPlugin('CourseMaterials');
   console.log('✅ Course materials: Google Drive and Apps Script adapters, nested listing, grounded indexing, PDF delivery, owner sync, reminders, academic style, and direct voice-note replies verified.');

@@ -498,6 +498,7 @@ export async function initDatabase() {
       sender_jid TEXT NOT NULL,
       course_query TEXT NOT NULL,
       file_name TEXT NOT NULL,
+      course_path TEXT NOT NULL DEFAULT '',
       is_group INTEGER NOT NULL DEFAULT 0,
       last_study_at INTEGER NOT NULL,
       next_check_at INTEGER NOT NULL,
@@ -562,6 +563,12 @@ export async function initDatabase() {
     } catch {
       // The course path was added by an earlier startup.
     }
+  }
+
+  try {
+    await db.exec(`ALTER TABLE course_study_engagement ADD COLUMN course_path TEXT NOT NULL DEFAULT '';`);
+  } catch {
+    // The course scope was added by an earlier startup.
   }
 
   try {

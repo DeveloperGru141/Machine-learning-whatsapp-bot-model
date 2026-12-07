@@ -15,7 +15,7 @@ function response(content, finishReason = 'stop', toolCalls) {
 }
 
 async function testHarnessContinuations() {
-  const [{ AgentHarness, boundToolOutput }, { llmClient, groqClients }, { contextManager, truncatePreservingEnds }, { pluginRegistry }, { analyticsEngine }, { db }] = await Promise.all([
+  const [{ AgentHarness, boundToolOutput }, { llmClient, groqClients }, { contextManager, truncatePreservingEnds }, { pluginRegistry }, { analyticsEngine }, { db, initDatabase }] = await Promise.all([
     import('../dist/agent/harness.js'),
     import('../dist/agent/llm-client.js'),
     import('../dist/core/context-manager.js'),
@@ -25,6 +25,7 @@ async function testHarnessContinuations() {
   ]);
 
   const harness = new AgentHarness();
+  await initDatabase();
   const originalChatCompletion = llmClient.chatCompletion;
   const originalBuildContext = contextManager.buildManagedContext;
   const originalRelevantTools = pluginRegistry.getRelevantToolDefinitions;
@@ -128,6 +129,22 @@ async function testHarnessContinuations() {
     await harness.handleMessage('Run the simulated action', context);
     assert.strictEqual(calls.length, 1, 'A failed tool must not be sent to an LLM for error interpretation.');
     assert.strictEqual(replies.pop(), "Sorry, I couldn't complete that just now. Please try again shortly.");
+
+    calls.length = 0;
+    replies.length = 0;
+    pluginRegistry.getRelevantToolDefinitions = async () => [];
+    llmClient.chatCompletion = async () => {
+      calls.push('initial');
+      return response(null, 'tool_calls', [{
+        id: 'call-blocked-course-tool',
+        type: 'function',
+        function: { name: 'list_course_pdfs', arguments: '{"course_or_folder":"IFT 201"}' },
+      }]);
+    };
+    await harness.handleMessage('Check the IFT 201 folder for PDFs', context);
+    assert.equal(calls.length, 1, 'A blocked course lookup must not go back to the model to invent a result.');
+    assert.match(replies.pop(), /haven’t checked its contents/i,
+      'The bot must say a blocked folder lookup did not run instead of claiming it inspected the folder.');
 
     const bounded = boundToolOutput(`HEAD${'x'.repeat(100)}TAIL`, 80);
     assert(bounded.includes('HEAD') && bounded.includes('TAIL'), 'Long tool results should retain both beginning and ending');

@@ -13,6 +13,7 @@ export interface StudyCheckInRecord {
   senderJid: string;
   courseQuery: string;
   fileName: string;
+  coursePath: string;
   lastStudyAt: number;
   nextCheckAt: number;
 }
@@ -65,22 +66,26 @@ export class StudyCheckInService {
     const matches = await this.materials.search(message.trim(), 3);
     const bestMatch = matches[0];
     if (!bestMatch || bestMatch.score < 0.2) return false;
+    const courseCode = message.match(/\b[A-Z]{2,6}[\s_-]?\d{2,4}\b/i)?.[0] || '';
+    const coursePath = String(bestMatch.coursePath || '');
+    const courseQuery = coursePath || courseCode || String(bestMatch.name || '').replace(/\.pdf$/i, '');
 
     const nextCheckAt = now + randomizedStudyCheckInDelay(this.random);
     await db.prepare(`
       INSERT INTO course_study_engagement
-        (chat_jid, sender_jid, course_query, file_name, is_group, last_study_at, next_check_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        (chat_jid, sender_jid, course_query, file_name, course_path, is_group, last_study_at, next_check_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(chat_jid) DO UPDATE SET
         sender_jid = excluded.sender_jid,
         course_query = excluded.course_query,
         file_name = excluded.file_name,
+        course_path = excluded.course_path,
         is_group = excluded.is_group,
         last_study_at = excluded.last_study_at,
         next_check_at = excluded.next_check_at,
         paused = CASE WHEN excluded.is_group = 1 THEN 0 ELSE course_study_engagement.paused END,
         updated_at = excluded.updated_at
-    `).run(chatJid, senderJid, message.trim().slice(0, 500), bestMatch.name, isGroup ? 1 : 0, now, nextCheckAt, now);
+    `).run(chatJid, senderJid, courseQuery.slice(0, 500), bestMatch.name, coursePath || courseCode, isGroup ? 1 : 0, now, nextCheckAt, now);
     return true;
   }
 
@@ -135,7 +140,7 @@ export class StudyCheckInService {
   public async reserveDue(now = Date.now()): Promise<StudyCheckInRecord | null> {
     const candidates = await db.prepare(`
       SELECT chat_jid AS chatJid, sender_jid AS senderJid, course_query AS courseQuery,
-        file_name AS fileName, last_study_at AS lastStudyAt, next_check_at AS nextCheckAt
+        file_name AS fileName, course_path AS coursePath, last_study_at AS lastStudyAt, next_check_at AS nextCheckAt
       FROM course_study_engagement
       WHERE paused = 0 AND chat_jid NOT LIKE '%@broadcast'
         AND (is_group = 0 OR EXISTS (
@@ -160,6 +165,7 @@ export class StudyCheckInService {
           senderJid: String(row.senderJid),
           courseQuery: String(row.courseQuery),
           fileName: String(row.fileName),
+          coursePath: String(row.coursePath || ''),
           lastStudyAt: Number(row.lastStudyAt),
           nextCheckAt: Number(row.nextCheckAt),
         };

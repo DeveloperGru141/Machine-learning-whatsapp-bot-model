@@ -1,6 +1,7 @@
 import { IPlugin, BotTool, ExecutionContext, ToolResult } from './types.js';
 import { isDirectContactSendRequest, requiresCurrentWebEvidence } from '../agent/query-intent.js';
 import { shouldSearchCourseMaterials } from '../agent/study-intent.js';
+import type { CourseConversationContext } from '../agent/course-context.js';
 
 export class PluginRegistry {
   private plugins: Map<string, IPlugin> = new Map();
@@ -77,7 +78,9 @@ export class PluginRegistry {
   }
 
   public resolveAlias(name: string): string {
-    return PluginRegistry.ALIAS_MAP[name] || name;
+    const candidate = String(name || '').trim();
+    const normalized = candidate.replace(/^(?:tool[.:/])+\s*/i, '').trim();
+    return PluginRegistry.ALIAS_MAP[candidate] || PluginRegistry.ALIAS_MAP[normalized] || normalized;
   }
 
   private validateValue(value: unknown, schema: any, path: string): string | null {
@@ -168,13 +171,20 @@ export class PluginRegistry {
    * Passing 25+ tool definitions to LLMs causes 30s+ grammar evaluation latency.
    * Passing 0-5 tools reduces inference time to 400ms-900ms while ensuring tools are never missed.
    */
-  public async getRelevantToolDefinitions(userMessage: string, isGroup?: boolean, _chatJid?: string): Promise<any[]> {
+  public async getRelevantToolDefinitions(
+    userMessage: string,
+    isGroup?: boolean,
+    _chatJid?: string,
+    courseConversation?: CourseConversationContext,
+  ): Promise<any[]> {
     const text = (userMessage || '').toLowerCase();
+    const routingText = `${text}\n${courseConversation?.routingText || ''}`.toLowerCase();
+    const hasActiveCourse = Boolean(courseConversation?.hasActiveCourse);
     const selected = new Set<string>();
 
     // Use dedicated course actions for simple summaries, drills, and Drive sync status.
     const summaryIntent = /\b(?:summari[sz]e|summary|simple terms|plain language|break down)\b/.test(text)
-      && /\b(?:course|lecture|notes?|handout|material|departmental|[a-z]{2,6}\s?\d{2,4})\b/.test(text);
+      && (/\b(?:course|lecture|notes?|handout|material|departmental|[a-z]{2,6}\s?\d{2,4})\b/.test(routingText) || hasActiveCourse);
     const drillIntent = /\b(?:quiz me|test me|drill me|practice question|exam question|revision question|random(?:ly)? (?:quiz|test|drill)|ask me a question|next question|another practice question)\b/.test(text);
     const pauseStudyCheckInsIntent = /\b(?:pause|stop|disable|turn off|switch off|no more)\b/.test(text)
       && /\b(?:automatic|auto|surprise)?\s*(?:study check[- ]?ins?|study reminders?|study quizzes|surprise quizzes|automatic quizzes)\b/.test(text);
@@ -195,11 +205,17 @@ export class PluginRegistry {
     else if (drillIntent) selected.add('start_course_drill');
     else if (summaryIntent) selected.add('summarize_course_pdf');
     else if (syncStatusIntent) selected.add('course_pdf_sync_status');
-    else if (shouldSearchCourseMaterials(userMessage)) selected.add('search_course_materials');
-    if (/\b(?:list|show|what|which|available)\b/.test(text) && /\b(?:course pdfs?|course materials?|lecture notes?|handouts?)\b/.test(text)) {
+    else if (shouldSearchCourseMaterials(userMessage) || (courseConversation?.shouldSearch && courseConversation.isFollowUp)) selected.add('search_course_materials');
+    if (summaryIntent && courseConversation?.shouldSearch) selected.add('search_course_materials');
+    const folderAction = hasActiveCourse && /\b(?:folder|directory)\b/.test(text)
+      && /\b(?:list|show|what|which|next|check|find|summari[sz]e|pdfs?|files?|notes?)\b/.test(text);
+    const asksCourseList = /\b(?:list|show|what|which|available)\b/.test(text)
+      && /\b(?:course pdfs?|course materials?|lecture notes?|handouts?|folder)\b/.test(routingText);
+    if (asksCourseList || folderAction || (summaryIntent && courseConversation?.isFollowUp)) {
       selected.add('list_course_pdfs');
     }
-    if (/\b(?:send|share|give|attach|provide|drop|forward)\b/.test(text) && /\b(?:course pdf|pdf|lecture notes?|handout|course material)\b/.test(text)) {
+    if (/\b(?:send|share|give|attach|provide|drop|forward)\b/.test(text)
+      && (/\b(?:course pdf|pdf|lecture notes?|handout|course material)\b/.test(text) || hasActiveCourse)) {
       selected.add('send_course_pdf');
     }
     if (/\b(?:sync|refresh|reindex|update)\b/.test(text) && /\b(?:course pdfs?|course materials?|drive(?: index| folder)?|lecture notes?)\b/.test(text)) {

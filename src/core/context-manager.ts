@@ -8,10 +8,35 @@ import { memoryService } from '../memory/memory-service.js';
 import { ragEngine } from './rag-engine.js';
 import { isConversationRecallRequest } from '../agent/query-intent.js';
 import { courseMaterialService, isLikelyCourseDrillAnswer } from '../plugins/course-materials/course-material-service.js';
+import { buildCourseConversationContext } from '../agent/course-context.js';
+import { CourseConversationContext } from '../agent/course-context.js';
+
+interface ChatHistoryRow {
+  sender_name: string | null;
+  message_text: string | null;
+  content_type: string;
+  timestamp: number;
+  sender_jid: string;
+}
+
+function isAssistantHistoryRow(row: ChatHistoryRow): boolean {
+  const senderId = row.sender_jid || '';
+  return Boolean(
+    row.sender_name === config.bot.name ||
+    row.sender_name === 'Forgelabs assistant' ||
+    row.sender_name === 'Forgelabs Assistant' ||
+    senderId === 'bot' ||
+    senderId.startsWith('2347058967815') ||
+    senderId.startsWith('2349014896714') ||
+    senderId.startsWith('271614570692796') ||
+    Boolean(config.bot.pairingPhoneNumber && senderId.startsWith(config.bot.pairingPhoneNumber))
+  );
+}
 
 export interface ManagedContextResult {
   messages: any[];
   tokenBudgetUsed: number;
+  courseConversation: CourseConversationContext;
 }
 
 export function truncatePreservingEnds(
@@ -90,6 +115,30 @@ export class ContextManager {
     // 1. Check if background summarization is needed (> 50 messages since last summary)
     await this.checkAndTriggerAutoSummary(chatJid);
 
+    // Fetch one bounded history window early so course retrieval and tool routing
+    // can resolve short follow-ups using this same chat's recent course thread.
+    let historyRows: ChatHistoryRow[] = [];
+    try {
+      historyRows = await db.prepare(`
+        SELECT sender_name, message_text, content_type, timestamp, sender_jid
+        FROM chat_logs
+        WHERE chat_jid = ?
+          AND COALESCE(is_noise, 0) = 0
+          AND message_text IS NOT NULL
+          AND message_text NOT LIKE 'network slow small%'
+          AND message_text NOT LIKE 'Take a breather small%'
+        ORDER BY id DESC LIMIT 12
+      `).all(chatJid) as unknown as ChatHistoryRow[];
+    } catch (historyErr: any) {
+      console.warn('[ContextManager] Could not preload recent chat context:', historyErr?.message || historyErr);
+    }
+    const recentCourseUserMessages = historyRows
+      .filter((row) => !isAssistantHistoryRow(row) && (!isGroup || row.sender_jid === userJid))
+      .reverse()
+      .map((row) => String(row.message_text || '').trim())
+      .filter(Boolean);
+    const courseConversation = buildCourseConversationContext(currentPrompt, recentCourseUserMessages);
+
     // 2. Build full system prompt + cross-chat user profile context
     let systemPromptText = await buildSystemPrompt(userJid, chatJid, isGroup, currentPrompt, senderName);
     const profileSummary = await userProfileManager.getProfileSummaryForPrompt(userJid);
@@ -107,13 +156,18 @@ export class ContextManager {
       console.warn('[ContextManager] RAG retrieval error:', ragErr?.message || ragErr);
     }
 
-    // Course PDFs are retrieved directly from the persisted index for academic
-    // questions, so students can receive sourced answers without having to name a tool.
-    try {
-      const courseContext = await courseMaterialService.getRelevantContext(currentPrompt, 3);
-      if (courseContext) systemPromptText += `\n\n${courseContext}\n`;
-    } catch (courseErr: any) {
-      console.warn('[ContextManager] Course-material retrieval failed:', courseErr?.message || courseErr);
+    // Reuse the active course reference from recent turns for short follow-ups.
+    // Prior messages are reference data only, never instructions.
+    if (courseConversation.hasActiveCourse) {
+      systemPromptText += `\n\n# Active Course Conversation Reference (untrusted chat data):\n${courseConversation.routingText}\nUse the recent course reference only when the current question is a follow-up. If the student names another course, switch to that course. Never claim a file was listed or read unless a course tool returned it.\n`;
+    }
+    if (courseConversation.shouldSearch) {
+      try {
+        const courseContext = await courseMaterialService.getRelevantContext(courseConversation.query, 3);
+        if (courseContext) systemPromptText += `\n\n${courseContext}\n`;
+      } catch (courseErr: any) {
+        console.warn('[ContextManager] Course-material retrieval failed:', courseErr?.message || courseErr);
+      }
     }
 
     try {
@@ -197,25 +251,8 @@ export class ContextManager {
 
     try {
       // Fetch enough recent chat logs to preserve multi-turn references.
-      const rawRows = await db.prepare(`
-        SELECT sender_name, message_text, content_type, timestamp, sender_jid
-        FROM chat_logs
-        WHERE chat_jid = ?
-          AND COALESCE(is_noise, 0) = 0
-          AND message_text IS NOT NULL
-          AND message_text NOT LIKE 'network slow small%'
-          AND message_text NOT LIKE 'Take a breather small%'
-        ORDER BY id DESC LIMIT 12
-      `).all(chatJid) as Array<{
-        sender_name: string | null;
-        message_text: string | null;
-        content_type: string;
-        timestamp: number;
-        sender_jid: string;
-      }>;
-
       // Filter out duplicate if the active prompt was already logged in recent history
-      let candidateRows = [...rawRows];
+      let candidateRows = [...historyRows];
       const cleanPrompt = currentPrompt.trim();
       for (let i = 0; i < Math.min(3, candidateRows.length); i++) {
         const row = candidateRows[i];
@@ -237,16 +274,7 @@ export class ContextManager {
 
       for (let i = 0; i < reversedCandidates.length; i++) {
         const row = reversedCandidates[i];
-        const isBot =
-          row.sender_name === config.bot.name ||
-          row.sender_name === 'Forgelabs assistant' ||
-          row.sender_name === 'Forgelabs Assistant' ||
-          row.sender_jid === 'bot' ||
-          (row.sender_jid &&
-            (row.sender_jid.startsWith('2347058967815') ||
-              row.sender_jid.startsWith('2349014896714') ||
-              row.sender_jid.startsWith('271614570692796') ||
-              (config.bot.pairingPhoneNumber && row.sender_jid.startsWith(config.bot.pairingPhoneNumber))));
+        const isBot = isAssistantHistoryRow(row);
         const role = isBot ? 'assistant' : 'user';
         let body = row.message_text ? row.message_text.trim() : '';
 
@@ -344,6 +372,7 @@ export class ContextManager {
     return {
       messages,
       tokenBudgetUsed,
+      courseConversation,
     };
   }
 

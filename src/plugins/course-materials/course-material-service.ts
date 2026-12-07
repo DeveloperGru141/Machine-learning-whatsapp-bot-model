@@ -8,7 +8,6 @@ import { AppsScriptDriveAdapter } from './apps-script-drive-adapter.js';
 const MAX_INDEXED_TEXT_CHARS = 5_500_000;
 const CHUNK_CHARS = 1_700;
 const CHUNK_OVERLAP = 180;
-const MAX_SEARCH_ROWS = 8_000;
 const STOP_WORDS = new Set('a an and are as at be by can do for from had has have how i in is it of on or that the this to was what when where which who why with according explain define describe discuss compare between about course lecture notes pdf'.split(' '));
 
 export interface CoursePageText {
@@ -133,6 +132,18 @@ function extractCourseCodes(value: string): string[] {
 
 function hasCourseCode(label: string, code: string): boolean {
   return extractCourseCodes(label).includes(code);
+}
+
+function matchesCourseScope(file: { name: string; coursePath?: string }, query: string): boolean {
+  const label = `${file.coursePath || ''} ${file.name || ''}`;
+  const codes = extractCourseCodes(query);
+  if (codes.length) return codes.every((code) => hasCourseCode(label, code));
+  const normalizedQuery = normalizeCourseLabel(query);
+  if (!normalizedQuery) return false;
+  const normalizedPath = normalizeCourseLabel(String(file.coursePath || ''));
+  const normalizedName = normalizeCourseLabel(String(file.name || ''));
+  return normalizedPath === normalizedQuery || normalizedPath.includes(normalizedQuery) ||
+    normalizedName === normalizedQuery || normalizedName.includes(normalizedQuery);
 }
 
 function scoreCourseChunk(queryTerms: string[], queryVector: Float32Array, row: any): number {
@@ -423,8 +434,10 @@ export class CourseMaterialService {
       if (resolved.kind === 'found') {
         documents = documents.filter((row) => String(row.id) === resolved.file.id);
       } else if (resolved.kind === 'ambiguous') {
-        const query = normalizeCourseLabel(fileNameQuery);
-        const folderMatches = documents.filter((row) => String(row.coursePath || '').split('/').some((segment: string) => normalizeCourseLabel(segment) === query));
+        const folderMatches = documents.filter((row) => matchesCourseScope({
+          name: String(row.name || ''),
+          coursePath: String(row.coursePath || ''),
+        }, fileNameQuery));
         if (!folderMatches.length) return null;
         documents = folderMatches;
       } else {
@@ -491,17 +504,28 @@ export class CourseMaterialService {
       const match = code.match(/^([a-z]{2,6})(\d{2,4})$/i);
       return match ? [match[1], match[2]] : [];
     }));
-    const terms = uniqueSearchTerms(query).filter((term) => !courseCodeParts.has(term));
+    const terms = uniqueSearchTerms(query).filter((term) => !courseCodeParts.has(term)).slice(0, 12);
     if (terms.length === 0 && courseCodes.length === 0) return [];
     const queryVector = vectorStore.embed(query);
+    const where: string[] = [];
+    const args: unknown[] = [];
+    const normalizedCourseLabelSql = `lower(replace(replace(replace(replace(coalesce(d.course_path, '') || ' ' || d.name, ' ', ''), '-', ''), '_', ''), '/', ''))`;
+    for (const code of courseCodes) {
+      where.push(`${normalizedCourseLabelSql} LIKE ?`);
+      args.push(`%${code}%`);
+    }
+    if (terms.length) {
+      where.push(`(${terms.map(() => "(lower(c.text) LIKE ? OR lower(d.name) LIKE ? OR lower(d.course_path) LIKE ?)").join(' OR ')})`);
+      for (const term of terms) args.push(`%${term}%`, `%${term}%`, `%${term}%`);
+    }
     const rows = await db.prepare(`
       SELECT c.drive_file_id AS fileId, d.name, d.course_path AS coursePath, c.page_start AS pageStart, c.page_end AS pageEnd,
         c.text, c.embedding
       FROM course_document_chunks c
       JOIN course_documents d ON d.drive_file_id = c.drive_file_id
+      WHERE ${where.join(' AND ')}
       ORDER BY d.name COLLATE NOCASE, c.page_start, c.chunk_index
-      LIMIT ?
-    `).all(MAX_SEARCH_ROWS) as any[];
+    `).all(...args) as any[];
     return rows.filter((row) => {
       if (!courseCodes.length) return true;
       const metadataAndText = `${String(row.coursePath || '')} ${String(row.name || '')} ${String(row.text || '')}`;
@@ -535,11 +559,12 @@ export class CourseMaterialService {
     ].join('\n');
   }
 
-  public async listDocuments(): Promise<Array<{ fileId: string; name: string; coursePath: string; indexedAt: number }>> {
-    return await db.prepare(`
+  public async listDocuments(courseQuery?: string): Promise<Array<{ fileId: string; name: string; coursePath: string; indexedAt: number }>> {
+    const rows = await db.prepare(`
       SELECT drive_file_id AS fileId, name, course_path AS coursePath, indexed_at AS indexedAt
       FROM course_documents ORDER BY name COLLATE NOCASE
     `).all() as unknown as Array<{ fileId: string; name: string; coursePath: string; indexedAt: number }>;
+    return courseQuery?.trim() ? rows.filter((row) => matchesCourseScope(row, courseQuery)) : rows;
   }
 
   public async resolveDocument(nameQuery: string): Promise<
@@ -569,7 +594,10 @@ export class CourseMaterialService {
     if (!candidates.length) return { kind: 'missing' };
     const bestScore = candidates[0].score;
     const best = candidates.filter((item) => item.score === bestScore);
-    if (best.length > 1) return { kind: 'ambiguous', names: best.slice(0, 8).map((item) => String(item.row.name)) };
+    if (best.length > 1) return {
+      kind: 'ambiguous',
+      names: best.slice(0, 8).map((item) => `${item.row.coursePath ? `${item.row.coursePath} / ` : ''}${item.row.name}`),
+    };
     const row = candidates[0].row;
     return {
       kind: 'found',

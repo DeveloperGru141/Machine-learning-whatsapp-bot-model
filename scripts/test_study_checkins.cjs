@@ -64,6 +64,8 @@ async function main() {
     'A direct course discussion that matches an indexed PDF should activate scheduling.');
   let record = await db.prepare('SELECT * FROM course_study_engagement WHERE chat_jid = ?').get(chatJid);
   assert.equal(record.file_name, 'CSC 201 Algorithms.pdf');
+  assert.equal(record.course_path, 'CSC 201',
+    'Study check-in scheduling should preserve the active course scope for later quiz selection.');
   assert.equal(Number(record.next_check_at) - now, 120 * 60_000);
 
   assert.equal(await service.pause(chatJid), true);

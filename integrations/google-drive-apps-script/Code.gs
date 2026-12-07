@@ -29,6 +29,7 @@ function doGet() {
 }
 
 function doPost(event) {
+  let action = 'parse';
   try {
     const raw = event && event.postData && event.postData.contents;
     if (typeof raw !== 'string' || raw.length > 2048) return jsonOutput({ ok: false, error: 'invalid_request' });
@@ -44,6 +45,7 @@ function doPost(event) {
     }
     if (!folderId || request.folderId !== folderId) return jsonOutput({ ok: false, error: 'invalid_folder' });
 
+    action = typeof request.action === 'string' ? request.action : 'unknown';
     if (request.action === 'list') return jsonOutput({ ok: true, ...listCourseFiles(folderId) });
     if (request.action === 'download') {
       if (typeof request.fileId !== 'string' || !/^[A-Za-z0-9_-]{5,200}$/.test(request.fileId)) {
@@ -54,19 +56,22 @@ function doPost(event) {
     return jsonOutput({ ok: false, error: 'unsupported_action' });
   } catch (error) {
     const errorCode = safeBridgeErrorCode(error);
-    console.error('Course Drive bridge request failed (' + errorCode + ').');
+    console.error('Course Drive bridge request failed during ' + action + ' (' + errorCode + ').');
     return jsonOutput({ ok: false, error: errorCode });
   }
 }
 
 function safeBridgeErrorCode(error) {
   const message = String(error && error.message || '').toLowerCase();
+  if (/^(drive_lookup_failed|drive_parent_lookup_failed|drive_metadata_failed|drive_read_failed|drive_quota|drive_permission|drive_file_unavailable|file_outside_folder|invalid_file|pdf_size_limit|unsupported_file)$/.test(message)) return message;
   if (message === 'invalid_file') return 'invalid_file';
   if (message === 'drive_file_unavailable' || isUnavailableDriveFileError(error)) return 'drive_file_unavailable';
   if (message.indexOf('outside the configured course folder') >= 0) return 'file_outside_folder';
   if (message.indexOf('exceeds the 10 mib bridge limit') >= 0 || message.indexOf('too large') >= 0) return 'pdf_size_limit';
   if (message.indexOf('only pdf files') >= 0 || message.indexOf('supported') >= 0) return 'unsupported_file';
-  if (message.indexOf('permission') >= 0 || message.indexOf('access denied') >= 0 || message.indexOf('not authorized') >= 0) return 'drive_permission';
+  if (message.indexOf('permission') >= 0 || message.indexOf('access denied') >= 0 || message.indexOf('not authorized') >= 0 || message.indexOf('insufficient privileges') >= 0) return 'drive_permission';
+  if (message.indexOf('quota') >= 0 || message.indexOf('rate limit') >= 0 || message.indexOf('too many times') >= 0) return 'drive_quota';
+  if (message.indexOf('getblob') >= 0 || message.indexOf('could not convert') >= 0 || message.indexOf('unable to export') >= 0 || message.indexOf('failed to read') >= 0) return 'drive_read_failed';
   return 'request_failed';
 }
 
@@ -130,14 +135,24 @@ function listCourseFiles(rootFolderId) {
 
 function downloadCoursePdf(rootFolderId, fileId) {
   const file = getCourseFile(rootFolderId, fileId);
-  const originalMimeType = file.getMimeType();
+  let originalMimeType;
+  try {
+    originalMimeType = file.getMimeType();
+  } catch (error) {
+    throw new Error(classifyBridgeFailure(error, 'drive_metadata_failed'));
+  }
   if (originalMimeType !== DRIVE_PDF_MIME && originalMimeType !== DRIVE_DOC_MIME) {
     throw new Error('Only PDF files and Google Docs are supported.');
   }
-  const blob = originalMimeType === DRIVE_DOC_MIME
-    ? file.getAs(DRIVE_PDF_MIME).setName(file.getName() + '.pdf')
-    : file.getBlob();
-  const bytes = blob.getBytes();
+  let bytes;
+  try {
+    const blob = originalMimeType === DRIVE_DOC_MIME
+      ? file.getAs(DRIVE_PDF_MIME).setName(file.getName() + '.pdf')
+      : file.getBlob();
+    bytes = blob.getBytes();
+  } catch (error) {
+    throw new Error(classifyBridgeFailure(error, 'drive_read_failed'));
+  }
   if (bytes.length === 0 || bytes.length > MAX_PDF_BYTES) throw new Error('Course PDF exceeds the 10 MiB bridge limit.');
   return {
     mimeType: DRIVE_PDF_MIME,
@@ -154,27 +169,33 @@ function getCourseFile(rootFolderId, fileId) {
   try {
     file = DriveApp.getFileById(fileId);
   } catch (error) {
-    if (isUnavailableDriveFileError(error)) {
-      throw new Error('drive_file_unavailable');
-    }
-    throw error;
+    throw new Error(classifyBridgeFailure(error, 'drive_lookup_failed'));
   }
   const pending = [];
-  const parents = file.getParents();
-  while (parents.hasNext()) pending.push(parents.next());
   const visited = {};
   let checked = 0;
-  while (pending.length > 0 && checked < MAX_FOLDERS) {
-    const folder = pending.shift();
-    const folderId = folder.getId();
-    if (folderId === rootFolderId) return file;
-    if (visited[folderId]) continue;
-    visited[folderId] = true;
-    checked++;
-    const grandparents = folder.getParents();
-    while (grandparents.hasNext()) pending.push(grandparents.next());
+  try {
+    const parents = file.getParents();
+    while (parents.hasNext()) pending.push(parents.next());
+    while (pending.length > 0 && checked < MAX_FOLDERS) {
+      const folder = pending.shift();
+      const parentId = folder.getId();
+      if (parentId === rootFolderId) return file;
+      if (visited[parentId]) continue;
+      visited[parentId] = true;
+      checked++;
+      const grandparents = folder.getParents();
+      while (grandparents.hasNext()) pending.push(grandparents.next());
+    }
+  } catch (error) {
+    throw new Error(classifyBridgeFailure(error, 'drive_parent_lookup_failed'));
   }
   throw new Error('File is outside the configured course folder.');
+}
+
+function classifyBridgeFailure(error, fallbackCode) {
+  const code = safeBridgeErrorCode(error);
+  return code === 'request_failed' ? fallbackCode : code;
 }
 
 function constantTimeEqual(left, right) {
