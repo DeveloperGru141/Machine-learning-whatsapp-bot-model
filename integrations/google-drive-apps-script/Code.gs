@@ -27,6 +27,20 @@ function setupCourseDriveBridge() {
   console.log('Do not share the token or put it in this script source.');
 }
 
+/** Run once from the Apps Script editor to authorize Drive byte-range requests. */
+function authorizeCourseDriveRangeDownloads() {
+  const folderId = PropertiesService.getScriptProperties().getProperty('COURSE_DRIVE_FOLDER_ID') || '';
+  if (!folderId) throw new Error('Run setupCourseDriveBridge before authorizing Drive range downloads.');
+  const response = UrlFetchApp.fetch(
+    'https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(folderId) + '?fields=id',
+    { headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() }, muteHttpExceptions: true }
+  );
+  if (response.getResponseCode() !== 200) {
+    throw new Error('Drive range authorization check failed (HTTP ' + response.getResponseCode() + ').');
+  }
+  console.log('Drive byte-range download access is authorized.');
+}
+
 function doGet() {
   return jsonOutput({ ok: false, error: 'post_required' });
 }
@@ -187,17 +201,32 @@ function downloadCoursePdfChunk(rootFolderId, fileId, offset) {
   }
   if (offset >= size) throw new Error('invalid_file');
 
-  let bytes;
+  const end = Math.min(offset + MAX_PDF_CHUNK_BYTES, size) - 1;
+  let response;
   try {
-    bytes = file.getBlob().getBytes();
+    response = UrlFetchApp.fetch(
+      'https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(fileId) + '?alt=media',
+      {
+        headers: {
+          Authorization: 'Bearer ' + ScriptApp.getOAuthToken(),
+          Range: 'bytes=' + offset + '-' + end,
+        },
+        muteHttpExceptions: true,
+      }
+    );
   } catch (error) {
     throw new Error(classifyBridgeFailure(error, 'drive_read_failed'));
   }
-  if (bytes.length !== size) throw new Error('drive_read_failed');
-  const chunk = bytes.slice(offset, Math.min(offset + MAX_PDF_CHUNK_BYTES, bytes.length));
+  const status = response.getResponseCode();
+  if (status === 401 || status === 403) throw new Error('drive_permission');
+  if (status === 404) throw new Error('drive_file_unavailable');
+  if (status === 429) throw new Error('drive_quota');
+  if (status !== 206) throw new Error('drive_read_failed');
+  const chunk = response.getContent();
+  if (!chunk || chunk.length !== end - offset + 1) throw new Error('drive_read_failed');
   return {
     mimeType: DRIVE_PDF_MIME,
-    totalBytes: bytes.length,
+    totalBytes: size,
     offset: offset,
     dataBase64: Utilities.base64Encode(chunk),
   };

@@ -231,6 +231,10 @@ function loadAppsScriptBridge(getFileById, options = {}) {
         put: (key, value, ttl) => { cacheValues.set(key, value); cacheWrites.push({ key, value, ttl }); },
       }),
     },
+    ScriptApp: { getOAuthToken: () => 'test-script-oauth-token' },
+    UrlFetchApp: {
+      fetch: options.fetchRange || (() => { throw new Error('Unexpected Apps Script URL Fetch request.'); }),
+    },
     Utilities: { base64Encode: (bytes) => Buffer.from(bytes).toString('base64') },
   };
   const sourcePath = path.resolve(__dirname, '../integrations/google-drive-apps-script/Code.gs');
@@ -320,7 +324,7 @@ function testAppsScriptBridgeErrorHandling() {
     getUrl: () => 'https://drive.google.com/file/d/large-course-file-123/view',
     // The file was returned by the root listing, but its parent metadata is unavailable.
     getParents: () => appsScriptIterator([]),
-    getBlob: () => ({ getBytes: () => largePdf }),
+    getBlob: () => { throw new Error('Large PDF chunking must use Drive byte ranges.'); },
   };
   const cacheValues = new Map();
   const cacheWrites = [];
@@ -328,13 +332,34 @@ function testAppsScriptBridgeErrorHandling() {
     getFiles: () => appsScriptIterator([largeFile]),
     getFolders: () => appsScriptIterator([]),
   };
+  const rangeRequests = [];
   const chunkedBridge = loadAppsScriptBridge(
     (fileId) => {
       assert.equal(fileId, 'large-course-file-123');
       return largeFile;
     },
-    { getFolderById: () => largeRootFolder, cacheValues, cacheWrites }
+    {
+      getFolderById: () => largeRootFolder,
+      cacheValues,
+      cacheWrites,
+      fetchRange: (url, request) => {
+        rangeRequests.push({ url, request });
+        if (url === 'https://www.googleapis.com/drive/v3/files/department-folder-123?fields=id') {
+          assert.equal(request.headers.Authorization, 'Bearer test-script-oauth-token');
+          assert.equal(request.muteHttpExceptions, true);
+          return { getResponseCode: () => 200 };
+        }
+        assert.equal(url, 'https://www.googleapis.com/drive/v3/files/large-course-file-123?alt=media');
+        assert.equal(request.headers.Authorization, 'Bearer test-script-oauth-token');
+        const match = /^bytes=(\d+)-(\d+)$/.exec(request.headers.Range);
+        assert(match, 'Drive request must include a valid byte range.');
+        const start = Number(match[1]);
+        const end = Number(match[2]);
+        return { getResponseCode: () => 206, getContent: () => largePdf.subarray(start, end + 1) };
+      },
+    }
   );
+  chunkedBridge.authorizeCourseDriveRangeDownloads();
   const listed = chunkedBridge.listCourseFiles('department-folder-123');
   assert.equal(listed.files[0].id, 'large-course-file-123');
   assert.equal(cacheWrites[0].ttl, 3600, 'The verified file allow-list should use a short cache lifetime.');
@@ -346,8 +371,26 @@ function testAppsScriptBridgeErrorHandling() {
   assert.deepEqual(
     Buffer.concat([Buffer.from(firstChunk.dataBase64, 'base64'), Buffer.from(secondChunk.dataBase64, 'base64')]),
     largePdf,
-    'Large PDFs should be returned as complete bounded chunks.'
+    'Large PDFs should be returned as exact Drive byte-range chunks.'
   );
+  assert.equal(rangeRequests.filter(({ url }) => url.includes('?alt=media')).length, 2,
+    'Each Apps Script chunk request should fetch only its requested Drive byte range.');
+
+  const permissionBridge = loadAppsScriptBridge(
+    () => largeFile,
+    {
+      cacheValues: new Map([['course_file_ids_department-folder-123', JSON.stringify(['large-course-file-123'])]]),
+      fetchRange: () => ({ getResponseCode: () => 403, getContent: () => Buffer.alloc(0) }),
+    }
+  );
+  const permissionFailure = JSON.parse(permissionBridge.doPost({
+    postData: { contents: JSON.stringify({
+      action: 'download_chunk', fileId: 'large-course-file-123', offset: 0,
+      token: 'bridge-test-secret', folderId: 'department-folder-123',
+    }) },
+  }).text);
+  assert.deepEqual(permissionFailure, { ok: false, error: 'drive_permission' },
+    'Drive authorization failures should be reported as a permission issue rather than a timeout or corrupted chunk.');
 }
 
 async function testOcrProcessSpawnRetry() {
