@@ -1,6 +1,8 @@
 import { CourseDriveSource, DriveCourseFile, GOOGLE_DOC_MIME, GOOGLE_PDF_MIME } from './google-drive-adapter.js';
 
-const MAX_BRIDGE_PDF_BYTES = 10 * 1024 * 1024;
+const MAX_BRIDGE_PDF_BYTES = 75 * 1024 * 1024;
+const MAX_INLINE_PDF_BYTES = 10 * 1024 * 1024;
+const PDF_CHUNK_BYTES = 4 * 1024 * 1024;
 const MAX_BRIDGE_FILES = 500;
 
 function cleanCoursePath(value: unknown): string {
@@ -41,6 +43,8 @@ interface AppsScriptResponse {
   complete?: boolean;
   mimeType?: string;
   dataBase64?: string;
+  totalBytes?: number;
+  offset?: number;
 }
 
 /** Drive adapter for a token-gated Google Apps Script web app; no Cloud Console key required. */
@@ -132,18 +136,77 @@ export class AppsScriptDriveAdapter implements CourseDriveSource {
     return files;
   }
 
-  public async downloadPdf(file: Pick<DriveCourseFile, 'id' | 'mimeType'>): Promise<Buffer> {
+  public async downloadPdf(file: Pick<DriveCourseFile, 'id' | 'mimeType' | 'size'>): Promise<Buffer> {
     if (!/^[A-Za-z0-9_-]{5,200}$/.test(file.id)) throw new Error('Google Drive returned an invalid file identifier.');
     if (file.mimeType !== GOOGLE_PDF_MIME && file.mimeType !== GOOGLE_DOC_MIME) {
       throw new Error('Only PDF files and native Google Docs can be downloaded as course PDFs.');
     }
-    const response = await this.request({ action: 'download', fileId: file.id });
-    if (response.mimeType !== GOOGLE_PDF_MIME || typeof response.dataBase64 !== 'string') {
-      throw new Error('Google Apps Script did not return a PDF file.');
+    if (file.mimeType === GOOGLE_PDF_MIME && Number(file.size) > MAX_INLINE_PDF_BYTES) {
+      return this.downloadPdfInChunks(file.id);
     }
-    const pdf = Buffer.from(response.dataBase64, 'base64');
-    if (pdf.length === 0 || pdf.length > MAX_BRIDGE_PDF_BYTES) throw new Error('Course PDF exceeds the Apps Script bridge size limit.');
-    if (pdf.subarray(0, 1024).indexOf(Buffer.from('%PDF-')) < 0) throw new Error('Google Apps Script did not return a valid PDF file.');
+
+    try {
+      const response = await this.request({ action: 'download', fileId: file.id });
+      if (response.mimeType !== GOOGLE_PDF_MIME || typeof response.dataBase64 !== 'string') {
+        throw new Error('Google Apps Script did not return a PDF file.');
+      }
+      const pdf = Buffer.from(response.dataBase64, 'base64');
+      return this.validatePdf(pdf);
+    } catch (error) {
+      // A stale/missing size field should not force a large PDF back into the
+      // old single-response limit. Retry through bounded chunks when the bridge
+      // explicitly reports that the inline response is too large.
+      if (file.mimeType === GOOGLE_PDF_MIME && /pdf_size_limit|inline bridge limit/i.test(String((error as Error)?.message || error))) {
+        return this.downloadPdfInChunks(file.id);
+      }
+      throw error;
+    }
+  }
+
+  private async downloadPdfInChunks(fileId: string): Promise<Buffer> {
+    let totalBytes: number | undefined;
+    let offset = 0;
+    let pdf: Buffer | undefined;
+
+    while (totalBytes === undefined || offset < totalBytes) {
+      const response = await this.request({ action: 'download_chunk', fileId, offset });
+      if (response.mimeType !== GOOGLE_PDF_MIME || typeof response.dataBase64 !== 'string') {
+        throw new Error('Google Apps Script returned an invalid PDF chunk.');
+      }
+      const responseTotalBytes = response.totalBytes;
+      if (typeof responseTotalBytes !== 'number' || !Number.isSafeInteger(responseTotalBytes) || responseTotalBytes <= 0 ||
+          responseTotalBytes > MAX_BRIDGE_PDF_BYTES || response.offset !== offset) {
+        throw new Error('Google Apps Script returned invalid PDF chunk metadata.');
+      }
+      if (totalBytes === undefined) {
+        totalBytes = responseTotalBytes;
+        pdf = Buffer.alloc(totalBytes);
+      } else if (responseTotalBytes !== totalBytes) {
+        throw new Error('The Drive PDF changed while it was being downloaded.');
+      }
+
+      if (totalBytes === undefined || pdf === undefined) {
+        throw new Error('Google Apps Script returned invalid PDF chunk metadata.');
+      }
+      const chunk = Buffer.from(response.dataBase64, 'base64');
+      const expectedBytes = Math.min(PDF_CHUNK_BYTES, totalBytes - offset);
+      if (chunk.length !== expectedBytes || chunk.length === 0) {
+        throw new Error('Google Apps Script returned an incomplete PDF chunk.');
+      }
+      chunk.copy(pdf!, offset);
+      offset += chunk.length;
+    }
+
+    return this.validatePdf(pdf!);
+  }
+
+  private validatePdf(pdf: Buffer): Buffer {
+    if (pdf.length === 0 || pdf.length > MAX_BRIDGE_PDF_BYTES) {
+      throw new Error('Course PDF exceeds the Apps Script bridge size limit.');
+    }
+    if (pdf.subarray(0, 1024).indexOf(Buffer.from('%PDF-')) < 0) {
+      throw new Error('Google Apps Script did not return a valid PDF file.');
+    }
     return pdf;
   }
 }

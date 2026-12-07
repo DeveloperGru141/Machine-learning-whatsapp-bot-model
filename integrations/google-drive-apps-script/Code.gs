@@ -5,7 +5,10 @@ const DRIVE_FOLDER_MIME = 'application/vnd.google-apps.folder';
 const MAX_FILES = 500;
 const MAX_FOLDERS = 500;
 const MAX_SCANNED_ITEMS = 5000;
-const MAX_PDF_BYTES = 10 * 1024 * 1024;
+const MAX_PDF_BYTES = 75 * 1024 * 1024;
+const MAX_INLINE_PDF_BYTES = 10 * 1024 * 1024;
+const MAX_PDF_CHUNK_BYTES = 4 * 1024 * 1024;
+const COURSE_FILE_CACHE_SECONDS = 3600;
 
 /** Run once from the Apps Script editor after replacing COURSE_FOLDER_ID. */
 function setupCourseDriveBridge() {
@@ -53,6 +56,13 @@ function doPost(event) {
       }
       return jsonOutput({ ok: true, ...downloadCoursePdf(folderId, request.fileId) });
     }
+    if (request.action === 'download_chunk') {
+      if (typeof request.fileId !== 'string' || !/^[A-Za-z0-9_-]{5,200}$/.test(request.fileId) ||
+          !Number.isSafeInteger(request.offset) || request.offset < 0) {
+        return jsonOutput({ ok: false, error: 'invalid_file' });
+      }
+      return jsonOutput({ ok: true, ...downloadCoursePdfChunk(folderId, request.fileId, request.offset) });
+    }
     return jsonOutput({ ok: false, error: 'unsupported_action' });
   } catch (error) {
     const errorCode = safeBridgeErrorCode(error);
@@ -67,7 +77,7 @@ function safeBridgeErrorCode(error) {
   if (message === 'invalid_file') return 'invalid_file';
   if (message === 'drive_file_unavailable' || isUnavailableDriveFileError(error)) return 'drive_file_unavailable';
   if (message.indexOf('outside the configured course folder') >= 0) return 'file_outside_folder';
-  if (message.indexOf('exceeds the 10 mib bridge limit') >= 0 || message.indexOf('too large') >= 0) return 'pdf_size_limit';
+  if (message.indexOf('inline bridge limit') >= 0 || message.indexOf('75 mib bridge limit') >= 0 || message.indexOf('too large') >= 0) return 'pdf_size_limit';
   if (message.indexOf('only pdf files') >= 0 || message.indexOf('supported') >= 0) return 'unsupported_file';
   if (message.indexOf('permission') >= 0 || message.indexOf('access denied') >= 0 || message.indexOf('not authorized') >= 0 || message.indexOf('insufficient privileges') >= 0) return 'drive_permission';
   if (message.indexOf('quota') >= 0 || message.indexOf('rate limit') >= 0 || message.indexOf('too many times') >= 0) return 'drive_quota';
@@ -130,6 +140,7 @@ function listCourseFiles(rootFolderId) {
   }
   if (pending.length > 0) complete = false;
   files.sort((left, right) => left.name.localeCompare(right.name));
+  cacheListedCourseFiles(rootFolderId, files);
   return { files: files, complete: complete };
 }
 
@@ -153,11 +164,70 @@ function downloadCoursePdf(rootFolderId, fileId) {
   } catch (error) {
     throw new Error(classifyBridgeFailure(error, 'drive_read_failed'));
   }
-  if (bytes.length === 0 || bytes.length > MAX_PDF_BYTES) throw new Error('Course PDF exceeds the 10 MiB bridge limit.');
+  if (bytes.length === 0 || bytes.length > MAX_INLINE_PDF_BYTES) throw new Error('Course PDF exceeds the inline bridge limit.');
   return {
     mimeType: DRIVE_PDF_MIME,
     dataBase64: Utilities.base64Encode(bytes),
   };
+}
+
+function downloadCoursePdfChunk(rootFolderId, fileId, offset) {
+  const file = getCourseFile(rootFolderId, fileId);
+  let originalMimeType;
+  let size;
+  try {
+    originalMimeType = file.getMimeType();
+    size = file.getSize();
+  } catch (error) {
+    throw new Error(classifyBridgeFailure(error, 'drive_metadata_failed'));
+  }
+  if (originalMimeType !== DRIVE_PDF_MIME) throw new Error('Only PDF files support chunked downloads.');
+  if (!Number.isSafeInteger(size) || size <= 0 || size > MAX_PDF_BYTES) {
+    throw new Error(size > MAX_PDF_BYTES ? 'Course PDF exceeds the 75 MiB bridge limit.' : 'Course PDF size is unavailable.');
+  }
+  if (offset >= size) throw new Error('invalid_file');
+
+  let bytes;
+  try {
+    bytes = file.getBlob().getBytes();
+  } catch (error) {
+    throw new Error(classifyBridgeFailure(error, 'drive_read_failed'));
+  }
+  if (bytes.length !== size) throw new Error('drive_read_failed');
+  const chunk = bytes.slice(offset, Math.min(offset + MAX_PDF_CHUNK_BYTES, bytes.length));
+  return {
+    mimeType: DRIVE_PDF_MIME,
+    totalBytes: bytes.length,
+    offset: offset,
+    dataBase64: Utilities.base64Encode(chunk),
+  };
+}
+
+function courseFileCacheKey(rootFolderId) {
+  return 'course_file_ids_' + rootFolderId;
+}
+
+function cacheListedCourseFiles(rootFolderId, files) {
+  try {
+    const ids = JSON.stringify(files.map(function(file) { return file.id; }));
+    // CacheService caps a value at 100 KB; stay below that limit with margin.
+    if (ids.length <= 90000) {
+      CacheService.getScriptCache().put(courseFileCacheKey(rootFolderId), ids, COURSE_FILE_CACHE_SECONDS);
+    }
+  } catch (error) {
+    console.warn('Could not cache the verified course Drive file list.');
+  }
+}
+
+function isFileInRecentCourseListing(rootFolderId, fileId) {
+  try {
+    const rawIds = CacheService.getScriptCache().get(courseFileCacheKey(rootFolderId));
+    if (!rawIds) return false;
+    const ids = JSON.parse(rawIds);
+    return Array.isArray(ids) && ids.indexOf(fileId) >= 0;
+  } catch (error) {
+    return false;
+  }
 }
 
 function getCourseFile(rootFolderId, fileId) {
@@ -171,6 +241,9 @@ function getCourseFile(rootFolderId, fileId) {
   } catch (error) {
     throw new Error(classifyBridgeFailure(error, 'drive_lookup_failed'));
   }
+  // The list endpoint has already traversed the configured root. Its short-lived
+  // allow-list avoids relying on incomplete parent metadata for shared Drive files.
+  if (isFileInRecentCourseListing(rootFolderId, fileId)) return file;
   const pending = [];
   const visited = {};
   let checked = 0;

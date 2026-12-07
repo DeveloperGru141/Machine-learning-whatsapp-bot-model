@@ -130,6 +130,48 @@ async function testAppsScriptDriveAdapter() {
   assert.equal((await adapter.downloadPdf(files[0])).toString(), pdf.toString());
   assert.deepEqual(requests.map((request) => request.action), ['list', 'download']);
 
+  const largePdf = Buffer.alloc(10 * 1024 * 1024 + 73, 0x62);
+  Buffer.from('%PDF-1.7\n').copy(largePdf);
+  const chunkRequests = [];
+  const chunkedAdapter = new AppsScriptDriveAdapter({
+    endpoint: 'https://script.google.com/macros/s/deployment_123/exec',
+    token: 'bridge-test-secret',
+    folderId: 'department-folder-123',
+    fetchImpl: async (_input, init = {}) => {
+      const body = JSON.parse(String(init.body));
+      chunkRequests.push(body);
+      assert.equal(body.action, 'download_chunk');
+      const offset = body.offset;
+      const chunk = largePdf.subarray(offset, Math.min(offset + 4 * 1024 * 1024, largePdf.length));
+      return Response.json({
+        ok: true,
+        mimeType: GOOGLE_PDF_MIME,
+        totalBytes: largePdf.length,
+        offset,
+        dataBase64: chunk.toString('base64'),
+      });
+    },
+  });
+  const downloadedLargePdf = await chunkedAdapter.downloadPdf({
+    id: 'large_apps_script_pdf_123', mimeType: GOOGLE_PDF_MIME, size: largePdf.length,
+  });
+  assert.deepEqual(downloadedLargePdf, largePdf, 'The Node adapter must reassemble bounded Apps Script chunks without corrupting PDF bytes.');
+  assert.equal(chunkRequests.length, 3, 'A 10 MiB+ PDF should use bounded chunks instead of one oversized JSON response.');
+  assert.deepEqual(chunkRequests.map((request) => request.offset), [0, 4 * 1024 * 1024, 8 * 1024 * 1024]);
+
+  const brokenChunkAdapter = new AppsScriptDriveAdapter({
+    endpoint: 'https://script.google.com/macros/s/deployment_123/exec',
+    token: 'bridge-test-secret',
+    folderId: 'department-folder-123',
+    fetchImpl: async () => Response.json({
+      ok: true, mimeType: GOOGLE_PDF_MIME, totalBytes: largePdf.length, offset: 5,
+      dataBase64: largePdf.subarray(0, 4 * 1024 * 1024).toString('base64'),
+    }),
+  });
+  await assert.rejects(brokenChunkAdapter.downloadPdf({
+    id: 'large_apps_script_pdf_123', mimeType: GOOGLE_PDF_MIME, size: largePdf.length,
+  }), /invalid PDF chunk metadata/i, 'Malformed chunk offsets must fail safely instead of returning corrupted content.');
+
   const invalidEndpoint = new AppsScriptDriveAdapter({
     endpoint: 'http://script.google.com/macros/s/deployment_123/exec',
     token: 'bridge-test-secret',
@@ -163,11 +205,13 @@ async function testAppsScriptDriveAdapter() {
     'Safe Apps Script rejection codes should be visible in per-file sync diagnostics.');
 }
 
-function loadAppsScriptBridge(getFileById) {
+function loadAppsScriptBridge(getFileById, options = {}) {
   const scriptProperties = {
     COURSE_DRIVE_BRIDGE_TOKEN: 'bridge-test-secret',
     COURSE_DRIVE_FOLDER_ID: 'department-folder-123',
   };
+  const cacheValues = options.cacheValues || new Map();
+  const cacheWrites = options.cacheWrites || [];
   const context = {
     console: { error() {}, log() {} },
     PropertiesService: {
@@ -177,7 +221,16 @@ function loadAppsScriptBridge(getFileById) {
       MimeType: { JSON: 'application/json' },
       createTextOutput: (text) => ({ text, setMimeType() { return this; } }),
     },
-    DriveApp: { getFileById },
+    DriveApp: {
+      getFileById,
+      getFolderById: options.getFolderById || (() => { throw new Error('Folder not found.'); }),
+    },
+    CacheService: {
+      getScriptCache: () => ({
+        get: (key) => cacheValues.get(key) || null,
+        put: (key, value, ttl) => { cacheValues.set(key, value); cacheWrites.push({ key, value, ttl }); },
+      }),
+    },
     Utilities: { base64Encode: (bytes) => Buffer.from(bytes).toString('base64') },
   };
   const sourcePath = path.resolve(__dirname, '../integrations/google-drive-apps-script/Code.gs');
@@ -255,6 +308,46 @@ function testAppsScriptBridgeErrorHandling() {
   }).text);
   assert.deepEqual(readFailure, { ok: false, error: 'drive_read_failed' },
     'Apps Script should report the failed download stage so future missing-file sync errors are diagnosable.');
+
+  const largePdf = Buffer.alloc(4 * 1024 * 1024 + 37, 0x61);
+  Buffer.from('%PDF-1.7\n').copy(largePdf);
+  const largeFile = {
+    getId: () => 'large-course-file-123',
+    getName: () => 'Large course PDF.pdf',
+    getMimeType: () => 'application/pdf',
+    getSize: () => largePdf.length,
+    getLastUpdated: () => new Date('2026-12-01T00:00:00Z'),
+    getUrl: () => 'https://drive.google.com/file/d/large-course-file-123/view',
+    // The file was returned by the root listing, but its parent metadata is unavailable.
+    getParents: () => appsScriptIterator([]),
+    getBlob: () => ({ getBytes: () => largePdf }),
+  };
+  const cacheValues = new Map();
+  const cacheWrites = [];
+  const largeRootFolder = {
+    getFiles: () => appsScriptIterator([largeFile]),
+    getFolders: () => appsScriptIterator([]),
+  };
+  const chunkedBridge = loadAppsScriptBridge(
+    (fileId) => {
+      assert.equal(fileId, 'large-course-file-123');
+      return largeFile;
+    },
+    { getFolderById: () => largeRootFolder, cacheValues, cacheWrites }
+  );
+  const listed = chunkedBridge.listCourseFiles('department-folder-123');
+  assert.equal(listed.files[0].id, 'large-course-file-123');
+  assert.equal(cacheWrites[0].ttl, 3600, 'The verified file allow-list should use a short cache lifetime.');
+  const firstChunk = chunkedBridge.downloadCoursePdfChunk('department-folder-123', 'large-course-file-123', 0);
+  const secondChunk = chunkedBridge.downloadCoursePdfChunk('department-folder-123', 'large-course-file-123', 4 * 1024 * 1024);
+  assert.equal(firstChunk.totalBytes, largePdf.length);
+  assert.equal(firstChunk.offset, 0);
+  assert.equal(secondChunk.offset, 4 * 1024 * 1024);
+  assert.deepEqual(
+    Buffer.concat([Buffer.from(firstChunk.dataBase64, 'base64'), Buffer.from(secondChunk.dataBase64, 'base64')]),
+    largePdf,
+    'Large PDFs should be returned as complete bounded chunks.'
+  );
 }
 
 async function testOcrProcessSpawnRetry() {

@@ -42,7 +42,7 @@ interface GoogleDriveAdapterOptions {
 export interface CourseDriveSource {
   isConfigured(): boolean;
   listCoursePdfs(): Promise<DriveCourseFile[]>;
-  downloadPdf(file: Pick<DriveCourseFile, 'id' | 'mimeType'>): Promise<Buffer>;
+  downloadPdf(file: Pick<DriveCourseFile, 'id' | 'mimeType' | 'size'>): Promise<Buffer>;
   isLastListingComplete?(): boolean;
 }
 
@@ -257,7 +257,7 @@ export class GoogleDriveAdapter implements CourseDriveSource {
     return files;
   }
 
-  public async downloadPdf(file: Pick<DriveCourseFile, 'id' | 'mimeType'>): Promise<Buffer> {
+  public async downloadPdf(file: Pick<DriveCourseFile, 'id' | 'mimeType' | 'size'>): Promise<Buffer> {
     const id = validateFileId(file.id);
     const endpoint = file.mimeType === GOOGLE_DOC_MIME
       ? `${DRIVE_API}/files/${encodeURIComponent(id)}/export`
