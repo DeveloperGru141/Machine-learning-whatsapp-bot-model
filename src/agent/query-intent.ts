@@ -55,6 +55,11 @@ export function requiresCurrentWebEvidence(text: string): boolean {
   );
 }
 
+/** True only when the user explicitly asks to search an external web source. */
+export function isExplicitWebLookupRequest(text: string): boolean {
+  return EXPLICIT_WEB_LOOKUP.test((text || '').trim());
+}
+
 const CURRENT_FOLLOW_UP =
   /^(?:and\s+)?(?:what about|how about|what of|also|he|she|they|it|that|those|them|him|his|her|their|its|there|how many|did he|did she|did they|has he|has she|have they|what's his|what is his|same for)\b|\b(?:this one|that one|the other one)\b/i;
 const SHORT_ACKNOWLEDGEMENT = /^(?:and\s+)?(?:yes|yeah|yep|no|nope|ok|okay|thanks|thank you|great|cool|fine|right|lol|haha|hello|hi|bye|what|who|why|how|where|when|which|also|then)\b/i;

@@ -63,6 +63,12 @@ export interface CourseSummarySource extends CourseStudySource {
   totalChunks: number;
 }
 
+export interface CourseOverviewSource {
+  documentCount: number;
+  excerptCount: number;
+  text: string;
+}
+
 export interface PendingCourseDrill {
   sourceText: string;
   fileName: string;
@@ -425,6 +431,57 @@ export class CourseMaterialService {
         totalChunks: rows.length,
       },
     };
+  }
+
+  /**
+   * Returns bounded, page-labelled excerpts across an indexed course folder.
+   * This is used for outline/topic questions whose wording may not occur verbatim
+   * in the PDF text, so lexical search alone would incorrectly return no match.
+   */
+  public async getCourseOverview(courseQuery: string, maxChars = 8_500): Promise<CourseOverviewSource | null> {
+    if (this.syncInFlight) await this.syncInFlight.catch(() => undefined);
+    const documents = await this.listDocuments(courseQuery);
+    if (!documents.length) return null;
+
+    const selectedDocuments = documents.slice(0, 8);
+    const documentBudget = Math.max(500, Math.floor(Math.min(8_500, Math.max(1_000, maxChars)) / selectedDocuments.length));
+    const excerpts: string[] = [];
+    let remaining = Math.min(8_500, Math.max(1_000, maxChars));
+
+    for (const document of selectedDocuments) {
+      if (remaining < 350) break;
+      const rows = await db.prepare(`
+        SELECT page_start AS pageStart, page_end AS pageEnd, text
+        FROM course_document_chunks WHERE drive_file_id = ?
+        ORDER BY chunk_index
+      `).all(document.fileId) as any[];
+      if (!rows.length) continue;
+
+      const perDocumentLimit = Math.min(documentBudget, remaining);
+      const sampleCount = Math.max(1, Math.min(rows.length, Math.floor(perDocumentLimit / 1_500)));
+      const offsets = Array.from({ length: sampleCount }, (_, index) => sampleCount === 1
+        ? 0
+        : Math.round(index * (rows.length - 1) / (sampleCount - 1)));
+      const samples = offsets.map((offset) => rows[offset]).filter(Boolean);
+      let documentText = '';
+      for (const row of samples) {
+        const pageStart = Number(row.pageStart);
+        const pageEnd = Number(row.pageEnd);
+        const textLimit = Math.max(250, Math.min(1_500, perDocumentLimit - documentText.length));
+        const excerpt = String(row.text || '').trim().slice(0, textLimit);
+        if (!excerpt) continue;
+        documentText += `${documentText ? '\n\n' : ''}[Page ${pageStart}${pageEnd !== pageStart ? `-${pageEnd}` : ''}]\n${excerpt}`;
+      }
+      if (!documentText) continue;
+      const label = `${document.coursePath ? `${document.coursePath} / ` : ''}${document.name}`;
+      const section = `${label}\n${documentText}`;
+      const boundedSection = section.slice(0, remaining);
+      excerpts.push(boundedSection);
+      remaining -= boundedSection.length;
+    }
+
+    if (!excerpts.length) return { documentCount: documents.length, excerptCount: 0, text: '' };
+    return { documentCount: documents.length, excerptCount: excerpts.length, text: excerpts.join('\n\n') };
   }
 
   public async getRandomStudySource(fileNameQuery?: string): Promise<CourseStudySource | null> {

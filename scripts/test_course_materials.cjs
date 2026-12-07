@@ -310,6 +310,8 @@ async function main() {
   await testOcrProcessSpawnRetry();
   const { documentReaderPlugin } = await import('../dist/plugins/document-reader/document-plugin.js');
   await pluginRegistry.registerPlugin(documentReaderPlugin);
+  const { webSearchPlugin } = await import('../dist/plugins/web-search/search-plugin.js');
+  await pluginRegistry.registerPlugin(webSearchPlugin);
 
   const suffix = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const fileA = { id: `course_a_${suffix}`, name: `CSC 301 Algorithms ${suffix}.pdf`, mimeType: GOOGLE_PDF_MIME, modifiedTime: '2026-12-01T10:00:00Z', md5Checksum: 'a1' };
@@ -459,6 +461,28 @@ async function main() {
   assert((await namesFor('Show the Drive course PDF sync status and downloaded files')).includes('course_pdf_sync_status'));
   const ownerContext = { senderJid: '2348108574293@s.whatsapp.net', senderName: 'Ademola', chatJid: `course-test-${suffix}@s.whatsapp.net`, isGroup: false, sock: { sendMessage: async () => ({ key: { id: 'ack-pdf' } }) } };
   const { buildCourseConversationContext } = await import('../dist/agent/course-context.js');
+  const { applyCourseScopeToToolArguments } = await import('../dist/agent/course-context.js');
+  const { isExplicitWebLookupRequest, requiresCurrentWebEvidence } = await import('../dist/agent/query-intent.js');
+  const initialTopicQuestion = 'We want to study UIL IFT 201 today. What topics are under the course?';
+  const initialTopicContext = buildCourseConversationContext(initialTopicQuestion);
+  assert.equal(initialTopicContext.shouldSearch, true, 'A course-code topic question should route to indexed course materials.');
+  assert.equal(initialTopicContext.activeCourseCode, 'IFT 201');
+  assert.equal(requiresCurrentWebEvidence(initialTopicQuestion), true, 'The temporal marker remains detectable for non-course current questions.');
+  assert.equal(isExplicitWebLookupRequest(initialTopicQuestion), false, 'A course question mentioning “today” is not an explicit web search.');
+  const topicFollowUp = buildCourseConversationContext('What topics are under the course?', [initialTopicQuestion]);
+  assert.equal(topicFollowUp.shouldSearch, true, 'Topic-list follow-ups should inherit the active course scope.');
+  assert.match(topicFollowUp.query, /IFT 201/i);
+  const scopedSearchArgs = applyCourseScopeToToolArguments('search_course_materials', { query: 'What topics are under the course?' }, topicFollowUp);
+  assert.match(scopedSearchArgs.query, /IFT 201/i, 'Search calls must retain the active course when the model omits it.');
+  const scopedListArgs = applyCourseScopeToToolArguments('list_course_pdfs', {}, topicFollowUp);
+  assert.equal(scopedListArgs.course_or_folder, 'IFT 201', 'Course listing calls must be scoped from conversation context.');
+  const topicTools = await pluginRegistry.getRelevantToolDefinitions(initialTopicQuestion, false, undefined, initialTopicContext);
+  const topicToolNames = topicTools.map((tool) => tool.function.name);
+  assert(topicToolNames.includes('search_course_materials'), 'Course-topic questions should expose indexed search.');
+  assert(topicToolNames.includes('list_course_pdfs'), 'Course-topic questions should expose a scoped index inventory check.');
+  assert(!topicToolNames.includes('web_search'), 'The word “today” must not displace course retrieval with web search.');
+  const explicitWebCourseTools = await pluginRegistry.getRelevantToolDefinitions('Search the web for the latest IFT 201 syllabus today', false, undefined, initialTopicContext);
+  assert(explicitWebCourseTools.some((tool) => tool.function.name === 'web_search'), 'An explicit web request should keep live web search available.');
   const followUp = buildCourseConversationContext('Summarize from its page one', [
     'Let us study IFT 201 and start with startups.',
     'All of these PDFs are under the UIL-IFT 201 folder.',
@@ -488,6 +512,14 @@ async function main() {
   const searchResult = await searchTool.execute({ query: 'what does binary search do' }, ownerContext);
   assert.equal(searchResult.success, true);
   assert.match(searchResult.message, /page 1/i);
+  const topicOverviewResult = await searchTool.execute({ query: 'What topics are under the course IFT 201?' }, ownerContext);
+  assert.equal(topicOverviewResult.success, true);
+  assert.match(topicOverviewResult.message, /PDF\(s\) are indexed for IFT 201/i,
+    'A lexical miss should check and report indexed course documents before claiming the course is missing.');
+  assert.match(topicOverviewResult.data, /IFT 201 \/ .*Lecture 01/);
+  assert.match(topicOverviewResult.data, /startups validate a business idea/i,
+    'The bounded course overview should return factual, page-labelled text from the indexed PDF.');
+  assert.doesNotMatch(topicOverviewResult.message, /re-upload/i);
   const listTool = plugin.tools.find((tool) => tool.name === 'list_course_pdfs');
   const scopedList = await listTool.execute({ course_or_folder: 'IFT 201' }, ownerContext);
   assert.equal(scopedList.data.count, 1);

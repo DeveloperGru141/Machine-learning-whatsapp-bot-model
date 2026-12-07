@@ -1,5 +1,5 @@
 import { IPlugin, BotTool, ExecutionContext, ToolResult } from './types.js';
-import { isDirectContactSendRequest, requiresCurrentWebEvidence } from '../agent/query-intent.js';
+import { isDirectContactSendRequest, isExplicitWebLookupRequest, requiresCurrentWebEvidence } from '../agent/query-intent.js';
 import { shouldSearchCourseMaterials } from '../agent/study-intent.js';
 import type { CourseConversationContext } from '../agent/course-context.js';
 
@@ -180,6 +180,7 @@ export class PluginRegistry {
     const text = (userMessage || '').toLowerCase();
     const routingText = `${text}\n${courseConversation?.routingText || ''}`.toLowerCase();
     const hasActiveCourse = Boolean(courseConversation?.hasActiveCourse);
+    const courseSourceRequest = Boolean(courseConversation?.shouldSearch) || shouldSearchCourseMaterials(userMessage);
     const selected = new Set<string>();
 
     // Use dedicated course actions for simple summaries, drills, and Drive sync status.
@@ -211,7 +212,9 @@ export class PluginRegistry {
       && /\b(?:list|show|what|which|next|check|find|summari[sz]e|pdfs?|files?|notes?)\b/.test(text);
     const asksCourseList = /\b(?:list|show|what|which|available)\b/.test(text)
       && /\b(?:course pdfs?|course materials?|lecture notes?|handouts?|folder)\b/.test(routingText);
-    if (asksCourseList || folderAction || (summaryIntent && courseConversation?.isFollowUp)) {
+    const asksCourseOutline = /\b(?:topics?|outline|units?|chapters?|contents?|covered|syllabus)\b/.test(text)
+      && (hasActiveCourse || /\b[A-Z]{2,6}[\s_-]?\d{2,4}\b/i.test(userMessage));
+    if (asksCourseList || asksCourseOutline || folderAction || (summaryIntent && courseConversation?.isFollowUp)) {
       selected.add('list_course_pdfs');
     }
     if (/\b(?:send|share|give|attach|provide|drop|forward)\b/.test(text)
@@ -279,7 +282,8 @@ export class PluginRegistry {
 
     // 3. Web Search & Live Info: only volatile facts or an explicit web lookup.
     const directContactSend = isDirectContactSendRequest(userMessage);
-    if (!directContactSend && requiresCurrentWebEvidence(userMessage)) {
+    const explicitWebLookup = isExplicitWebLookupRequest(userMessage);
+    if (!directContactSend && requiresCurrentWebEvidence(userMessage) && (!courseSourceRequest || explicitWebLookup)) {
       selected.add('web_search');
     }
     if (

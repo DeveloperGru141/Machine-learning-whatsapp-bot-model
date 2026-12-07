@@ -92,6 +92,30 @@ async function testHarnessContinuations() {
     assert.doesNotMatch(nextStudyReply, /Study nudge:/, 'The harness must not append a nudge to every academic reply.');
 
     calls.length = 0;
+    const courseTopicQuestion = 'We want to study UIL IFT 201 today. What topics are under the course?';
+    contextManager.buildManagedContext = async () => ({
+      messages: [
+        { role: 'system', content: 'Use indexed course sources for course questions.' },
+        { role: 'user', content: `Ademola: ${courseTopicQuestion}` },
+      ],
+      tokenBudgetUsed: 100,
+    });
+    const availableCourseTools = ['search_course_materials', 'list_course_pdfs']
+      .map((name) => ({ type: 'function', function: { name, parameters: { type: 'object', properties: {} } } }));
+    const webSearchTool = { type: 'function', function: { name: 'web_search', parameters: { type: 'object', properties: {} } } };
+    pluginRegistry.getRelevantToolDefinitions = async (routingMessage) =>
+      String(routingMessage).includes('current latest') ? [webSearchTool] : availableCourseTools;
+    llmClient.chatCompletion = async (params) => {
+      calls.push(params);
+      return response('I will check the indexed IFT 201 course material.');
+    };
+    await harness.handleMessage(courseTopicQuestion, context);
+    const exposedCourseToolNames = (calls[0]?.tools || []).map((tool) => tool.function.name);
+    assert(exposedCourseToolNames.includes('search_course_materials'), 'A course-topic question mentioning “today” must keep indexed search exposed.');
+    assert(exposedCourseToolNames.includes('list_course_pdfs'), 'A course-topic question must keep the scoped PDF inventory available.');
+    assert(!exposedCourseToolNames.includes('web_search'), 'A generic temporal word must not force web-only routing for course questions.');
+
+    calls.length = 0;
     pluginRegistry.getRelevantToolDefinitions = async () => [{ function: { name: 'simulated_tool', parameters: { type: 'object', properties: {} } } }];
     const toolResponses = [
       response(null, 'tool_calls', [{ id: 'call-1', type: 'function', function: { name: 'simulated_tool', arguments: '{}' } }]),

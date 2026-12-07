@@ -35,7 +35,23 @@ export function createCourseMaterialsPlugin(
         }
         const results = await service.search(args.query.trim(), 5);
         if (!results.length) {
-          return { success: true, message: 'No indexed course PDF contains a strong match for that question. Do not claim a course-specific answer from the Drive materials.', data: { results: [] } };
+          const topicOverviewRequest = /\b(?:topics?|outline|units?|chapters?|contents?|covered|syllabus|course overview)\b/i.test(args.query);
+          const courseScope = args.query.match(/\b[A-Z]{2,6}[\s_-]?\d{2,4}\b/i)?.[0]
+            || args.query.match(/\b(?:under|inside|from|in)\s+(?:the\s+)?(.{2,100}?)(?:\s+folder|[?.!,]|$)/i)?.[1]?.trim();
+          if (topicOverviewRequest && courseScope) {
+            const overview = await service.getCourseOverview(courseScope);
+            if (overview?.excerptCount) {
+              return {
+                success: true,
+                message: `The exact wording did not match indexed chunks. ${overview.documentCount} PDF(s) are indexed for ${courseScope}; these page-labelled excerpts cover ${overview.excerptCount} of them. Use only the supplied evidence, cite each PDF and page, and do not present this sample as a complete syllabus.`,
+                data: overview.text,
+              };
+            }
+            if (overview) {
+              return { success: true, message: `${overview.documentCount} PDF(s) are indexed for ${courseScope}, but they have no extracted searchable text. Do not say the folder is empty or ask the student to re-upload; report that text extraction needs attention.`, data: { documentCount: overview.documentCount, excerptCount: 0 } };
+            }
+          }
+          return { success: true, message: 'No strong text match was found for that query. This does not prove that the course PDFs are absent. Check list_course_pdfs for the active course before describing its index or asking anyone to upload files.', data: { results: [] } };
         }
         const excerpts = results.map((row, index) => `Excerpt ${index + 1} — ${row.coursePath ? `${row.coursePath} / ` : ''}${row.name}, page ${row.pageStart}${row.pageEnd !== row.pageStart ? `-${row.pageEnd}` : ''}\n${row.text.slice(0, 1_000)}`);
         return {

@@ -5,12 +5,12 @@ import { ExecutionContext } from '../plugins/types.js';
 import { logAutonomousAction } from '../memory/db.js';
 import { contextManager } from '../core/context-manager.js';
 import { analyticsEngine } from '../core/analytics.js';
-import { getCurrentEvidenceContext, hasFreshLiveEvidence, isDirectContactSendRequest } from './query-intent.js';
+import { getCurrentEvidenceContext, hasFreshLiveEvidence, isDirectContactSendRequest, isExplicitWebLookupRequest } from './query-intent.js';
 import { isStudyBuddyRequest } from './study-intent.js';
 import { appendStudyReminder } from './study-reminder.js';
 import { courseMaterialService, isLikelyCourseDrillAnswer } from '../plugins/course-materials/course-material-service.js';
 import { studyCheckInService } from '../plugins/course-materials/study-checkins.js';
-import { buildCourseConversationContext } from './course-context.js';
+import { applyCourseScopeToToolArguments, buildCourseConversationContext } from './course-context.js';
 
 const EMOJI_SEQUENCE_REGEX =
   /(?:\p{Extended_Pictographic}|\p{Emoji_Presentation})(?:\uFE0F|\p{Emoji_Modifier})?(?:\u200D(?:\p{Extended_Pictographic}|\p{Emoji_Presentation})(?:\uFE0F|\p{Emoji_Modifier})?)*/gu;
@@ -405,7 +405,12 @@ export class AgentHarness {
     }
     const directContactSend = isDirectContactSendRequest(userMessage);
     const currentEvidenceContext = getCurrentEvidenceContext(userMessage, previousUserMessages);
-    const needsCurrentEvidence = !directContactSend && currentEvidenceContext.required;
+    // Course questions are answered from the indexed PDFs. A casual temporal word
+    // such as “today” must not replace the course tools with web search.
+    const courseSourceRequest = courseConversation.shouldSearch;
+    const explicitWebLookup = isExplicitWebLookupRequest(userMessage);
+    const needsCurrentEvidence = !directContactSend && currentEvidenceContext.required
+      && (!courseSourceRequest || explicitWebLookup);
     const routedTools = await pluginRegistry.getRelevantToolDefinitions(
       needsCurrentEvidence ? `${userMessage} current latest` : userMessage,
       context.isGroup,
@@ -550,6 +555,7 @@ The requested live web lookup did not produce verifiable results. The user permi
             // Preserve the user's question and its current-chat follow-up context.
             toolArgs = { query: currentEvidenceContext.query, force_live: true };
           }
+          toolArgs = applyCourseScopeToToolArguments(toolName, toolArgs as Record<string, unknown>, courseConversation);
 
           const dedupKey = `${toolName}:${stableSerialize(toolArgs)}`;
           if (executedToolKeys.has(dedupKey)) {

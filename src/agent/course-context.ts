@@ -2,7 +2,7 @@ import { isStudyBuddyRequest } from './study-intent.js';
 
 const COURSE_CODE = /\b[A-Z]{2,6}[\s_-]?\d{2,4}\b/i;
 const COURSE_ANCHOR = /\b(?:course|coursework|lecture|department(?:al)?|class notes?|handout|syllabus|semester|mid[- ]?sem|exam|quiz|assignment|homework|lab report|course pdf|course materials?|study group|revision|pdf|folder)\b/i;
-const COURSE_FOLLOW_UP = /\b(?:it|its|this|that|these|those|them|they|same|next|another|more|continue|elaborate|page one|first page|from page|in that folder|the folder|the pdf|the notes|what about|and then|summari[sz]e|list|show|find|check|send|share)\b/i;
+const COURSE_FOLLOW_UP = /\b(?:it|its|this|that|these|those|them|they|same|next|another|more|continue|elaborate|page one|first page|from page|in that folder|the folder|the pdf|the notes|what about|and then|summari[sz]e|list|show|find|check|send|share|topics?|outline|units?|chapters?|contents?|covered|syllabus)\b/i;
 const FOLDER_REFERENCE = /\b(?:under|inside|in|from)\s+(?:the\s+)?(.{2,100}?)\s+folder\b/i;
 
 function cleanMessage(value: string): string {
@@ -33,6 +33,35 @@ export interface CourseConversationContext {
   hasActiveCourse: boolean;
   isFollowUp: boolean;
   shouldSearch: boolean;
+}
+
+/** Fills missing scope on model-generated course lookup arguments from this chat. */
+export function applyCourseScopeToToolArguments(
+  toolName: string,
+  toolArgs: Record<string, unknown>,
+  courseConversation: CourseConversationContext,
+): Record<string, unknown> {
+  if (!courseConversation.hasActiveCourse) return toolArgs;
+  const scope = courseConversation.activeFolder || courseConversation.activeCourseCode || courseConversation.activeCourse;
+  if (!scope) return toolArgs;
+
+  if (toolName === 'search_course_materials') {
+    const currentQuery = typeof toolArgs.query === 'string' ? toolArgs.query.trim() : '';
+    const baseQuery = currentQuery || courseConversation.query;
+    return {
+      ...toolArgs,
+      query: baseQuery.toLocaleLowerCase().includes(scope.toLocaleLowerCase())
+        ? baseQuery.slice(0, 1000)
+        : `${baseQuery} ${scope}`.trim().slice(0, 1000),
+    };
+  }
+
+  if (toolName === 'list_course_pdfs'
+    && typeof toolArgs.course_or_folder !== 'string'
+    && typeof toolArgs.folder !== 'string') {
+    return { ...toolArgs, course_or_folder: scope };
+  }
+  return toolArgs;
 }
 
 /**
