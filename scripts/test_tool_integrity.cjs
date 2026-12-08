@@ -133,6 +133,7 @@ async function main() {
   assert.equal(statusDispatches, 1, 'Repeated status payload must be sent once.');
 
   // Tool routing must distinguish direct sends, group sends, lookups, and bare confirmations.
+  await pluginRegistry.registerPlugin(webSearchPlugin);
   await pluginRegistry.registerPlugin(contactPlugin);
   await pluginRegistry.registerPlugin(groupAdminPlugin);
   await pluginRegistry.registerPlugin({
@@ -150,11 +151,17 @@ async function main() {
   assert.equal(requiresCurrentWebEvidence('Who is William Shakespeare?'), false, 'Stable biographical knowledge should stay with the model.');
   assert.equal(requiresCurrentWebEvidence('Explain price elasticity.'), false, 'A stable explanation containing “price” should not trigger live search.');
   assert.equal(requiresCurrentWebEvidence('What is the latest price of Bitcoin?'), true, 'A volatile current price requires live evidence.');
+  assert.equal(requiresCurrentWebEvidence('Me wey never chop today.'), false, 'A casual statement with a time word must not trigger web search.');
+  assert.equal(requiresCurrentWebEvidence('That match today was a good one.'), false, 'A conversational comment about a live topic must not trigger web search.');
+  assert.equal(requiresCurrentWebEvidence('Who won the match today?'), true, 'A current sports result question needs live evidence.');
+  assert.equal(requiresCurrentWebEvidence('What is the weather in Lagos right now?'), true, 'A current weather question needs live evidence.');
   assert.equal(requiresCurrentWebEvidence('Search the web for the official documentation.'), true, 'An explicit online lookup should use web search.');
   assert.equal(requiresCurrentWebEvidence('Do not perform a live web search for everything.'), false, 'A correction against broad searching must not trigger a web lookup.');
   assert.equal(isExplicitWebLookupRequest('Stop performing a live web search for everything.'), false, 'A request to stop web searches must not count as an explicit search request.');
   assert.equal(requiresCurrentWebEvidence('Search for everything.'), false, 'The generic word “search” without an external-web target must not force web search.');
   assert.equal(requiresCurrentWebEvidence('Ode.'), false, 'Casual chat must not trigger web search.');
+  assert.equal(getCurrentEvidenceContext('Me wey never chop today.', ['What is the latest price of Bitcoin?']).required, false,
+    'A casual message containing “today” must not inherit a previous live lookup.');
   assert.equal(getCurrentEvidenceContext('Ode.', ['The indexed course bundle', 'Stop performing a live web search for everything.']).required, false,
     'Casual chat after a search correction must not inherit live lookup intent.');
   assert.equal(getCurrentEvidenceContext('Fuck off.', ['What is the latest price of Bitcoin?']).required, false,
@@ -167,6 +174,9 @@ async function main() {
   assert(!(await namesFor('Don’t be stupid, stop performing a live web search for everything.')).includes('web_search'),
     'A correction against over-searching must leave the web tool unavailable.');
   assert(!(await namesFor('Ode.')).includes('web_search'), 'Casual chat must not expose live web search.');
+  assert(!(await namesFor('Me wey never chop today.')).includes('web_search'), 'A time reference in casual chat must not expose live web search.');
+  assert(!(await namesFor('That match today was a good one.')).includes('web_search'), 'A casual comment about a match must not expose live web search.');
+  assert((await namesFor('Who won the match today?')).includes('web_search'), 'A live result question must expose live web search.');
   assert((await namesFor('yes')).includes('send_message_to_contact') === false, 'Bare yes must not expose direct message dispatch without a pending send confirmation.');
   await chatLogger.logOutboundMessage(chatJid, 'Would you like me to send the message to Alex now?');
   assert(!(await namesFor('yes')).includes('send_message_to_contact'), 'A generic yes must never infer contact dispatch from earlier chat history.');

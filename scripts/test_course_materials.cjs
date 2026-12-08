@@ -756,7 +756,7 @@ async function main() {
   const initialTopicContext = buildCourseConversationContext(initialTopicQuestion);
   assert.equal(initialTopicContext.shouldSearch, true, 'A course-code topic question should route to indexed course materials.');
   assert.equal(initialTopicContext.activeCourseCode, 'IFT 201');
-  assert.equal(requiresCurrentWebEvidence(initialTopicQuestion), true, 'The temporal marker remains detectable for non-course current questions.');
+  assert.equal(requiresCurrentWebEvidence(initialTopicQuestion), false, 'A temporal word in an indexed-course question must not independently trigger web search.');
   assert.equal(isExplicitWebLookupRequest(initialTopicQuestion), false, 'A course question mentioning “today” is not an explicit web search.');
   const topicFollowUp = buildCourseConversationContext('What topics are under the course?', [initialTopicQuestion]);
   assert.equal(topicFollowUp.shouldSearch, true, 'Topic-list follow-ups should inherit the active course scope.');
