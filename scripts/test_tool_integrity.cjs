@@ -24,7 +24,7 @@ async function main() {
     import('../dist/config/env.js'),
     import('../dist/agent/harness.js'),
   ]);
-  const { requiresCurrentWebEvidence } = await import('../dist/agent/query-intent.js');
+  const { getCurrentEvidenceContext, isExplicitWebLookupRequest, requiresCurrentWebEvidence } = await import('../dist/agent/query-intent.js');
   const { contactService } = await import('../dist/memory/contact-service.js');
 
   await initDatabase();
@@ -151,9 +151,22 @@ async function main() {
   assert.equal(requiresCurrentWebEvidence('Explain price elasticity.'), false, 'A stable explanation containing “price” should not trigger live search.');
   assert.equal(requiresCurrentWebEvidence('What is the latest price of Bitcoin?'), true, 'A volatile current price requires live evidence.');
   assert.equal(requiresCurrentWebEvidence('Search the web for the official documentation.'), true, 'An explicit online lookup should use web search.');
+  assert.equal(requiresCurrentWebEvidence('Do not perform a live web search for everything.'), false, 'A correction against broad searching must not trigger a web lookup.');
+  assert.equal(isExplicitWebLookupRequest('Stop performing a live web search for everything.'), false, 'A request to stop web searches must not count as an explicit search request.');
+  assert.equal(requiresCurrentWebEvidence('Search for everything.'), false, 'The generic word “search” without an external-web target must not force web search.');
+  assert.equal(requiresCurrentWebEvidence('Ode.'), false, 'Casual chat must not trigger web search.');
+  assert.equal(getCurrentEvidenceContext('Ode.', ['The indexed course bundle', 'Stop performing a live web search for everything.']).required, false,
+    'Casual chat after a search correction must not inherit live lookup intent.');
+  assert.equal(getCurrentEvidenceContext('Fuck off.', ['What is the latest price of Bitcoin?']).required, false,
+    'An unrelated casual message must not inherit an earlier volatile-question search.');
+  assert.equal(getCurrentEvidenceContext('and Ronaldo?', ['How many goals did Messi score this season?']).required, true,
+    'An explicit short entity follow-up must retain the live lookup context.');
   assert.equal(requiresCurrentWebEvidence('Search my contacts for Alex.'), false, 'An internal contact search must not route to the web.');
   const namesFor = async (message) => (await pluginRegistry.getRelevantToolDefinitions(message, false, chatJid))
     .map((tool) => tool.function.name);
+  assert(!(await namesFor('Don’t be stupid, stop performing a live web search for everything.')).includes('web_search'),
+    'A correction against over-searching must leave the web tool unavailable.');
+  assert(!(await namesFor('Ode.')).includes('web_search'), 'Casual chat must not expose live web search.');
   assert((await namesFor('yes')).includes('send_message_to_contact') === false, 'Bare yes must not expose direct message dispatch without a pending send confirmation.');
   await chatLogger.logOutboundMessage(chatJid, 'Would you like me to send the message to Alex now?');
   assert(!(await namesFor('yes')).includes('send_message_to_contact'), 'A generic yes must never infer contact dispatch from earlier chat history.');

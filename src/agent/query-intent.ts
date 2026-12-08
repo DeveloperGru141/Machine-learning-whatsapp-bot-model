@@ -16,9 +16,10 @@ const CURRENT_QUANTITY =
 const CURRENT_ROLE_OR_VALUE =
   /\b(?:who is|who's|what is)\s+(?:the\s+)?(?:current\s+)?(?:president|prime minister|ceo|head coach|manager|leader|governor|mayor|richest person)\s+(?:of|in)\b|\b(?:price|exchange rate|stock price|market cap|weather|temperature)\s+(?:of|in|for)\b|\bwhere does\s+[\w'-]+\s+play\b|\bwhat (?:team|club) does\s+[\w'-]+\s+play for\b/i;
 
+const NEGATED_WEB_LOOKUP =
+  /\b(?:don't|do not|never|stop|quit|avoid|no more)\b.{0,80}\b(?:perform(?:ing)?|run(?:ning)?|do(?:ing)?|search(?:ing)?|look(?:ing)?\s+up|brows(?:e|ing))\b.{0,50}\b(?:web|internet|online)\b|\b(?:don't|do not|never|stop|quit|avoid|no more)\b.{0,80}\b(?:live\s+)?web\s+search\b/i;
 const EXPLICIT_WEB_LOOKUP =
-  /\b(?:search(?:\s+for)?|look\s+up|google|browse)\s+(?:the\s+)?(?:web|internet|online)\b|\b(?:search|look\s+up|google)\b.{0,60}\b(?:on|from)\s+(?:the\s+)?(?:web|internet|online)\b/i;
-const EXPLICIT_SEARCH_REQUEST = /\b(?:search(?:\s+for)?|look\s+up|google)\s+.{2,}/i;
+  /\b(?:search(?:\s+for)?|look\s+up|google|browse)\s+(?:(?:the\s+)?(?:live\s+)?(?:web|internet|online))\b|\b(?:search|look\s+up|google|browse)\b.{0,60}\b(?:on|from|across)\s+(?:the\s+)?(?:live\s+)?(?:web|internet|online)\b|\b(?:perform|run|do)\s+(?:a\s+)?(?:live\s+)?web\s+search\b/i;
 
 const INTERNAL_SEARCH_REQUEST =
   /\b(?:search|find|look\s+up|lookup)\b.{0,60}\b(?:my\s+)?(?:contacts?|address book|chat history|conversation history|messages?|group history|saved facts|memory|files?|documents?)\b|\b(?:contacts?|address book|chat history|conversation history|messages?|group history|saved facts|memory|files?|documents?)\b.{0,60}\b(?:search|find|look\s+up|lookup)\b/i;
@@ -44,20 +45,20 @@ export function isDirectContactSendRequest(text: string): boolean {
 
 export function requiresCurrentWebEvidence(text: string): boolean {
   const normalized = (text || '').trim();
-  const explicitWebRequest = EXPLICIT_WEB_LOOKUP.test(normalized);
+  const explicitWebRequest = !NEGATED_WEB_LOOKUP.test(normalized) && EXPLICIT_WEB_LOOKUP.test(normalized);
   if (!explicitWebRequest && INTERNAL_SEARCH_REQUEST.test(normalized)) return false;
-  const explicitSearchRequest = explicitWebRequest || EXPLICIT_SEARCH_REQUEST.test(normalized);
   return (
     CURRENT_MARKERS.test(normalized) ||
     CURRENT_QUANTITY.test(normalized) ||
     CURRENT_ROLE_OR_VALUE.test(normalized) ||
-    explicitSearchRequest
+    explicitWebRequest
   );
 }
 
 /** True only when the user explicitly asks to search an external web source. */
 export function isExplicitWebLookupRequest(text: string): boolean {
-  return EXPLICIT_WEB_LOOKUP.test((text || '').trim());
+  const normalized = (text || '').trim();
+  return !NEGATED_WEB_LOOKUP.test(normalized) && EXPLICIT_WEB_LOOKUP.test(normalized);
 }
 
 const CURRENT_FOLLOW_UP =
@@ -75,7 +76,9 @@ export function getCurrentEvidenceContext(
   const current = currentMessage.trim();
   if (requiresCurrentWebEvidence(current)) return { required: true, query: current };
 
-  const shortEntityFollowUp = /^(?:and\s+)?[\p{L}\p{M}'’-]+(?:\s+[\p{L}\p{M}'’-]+)?\??$/iu.test(current);
+  // Bare short chat replies (for example “Ode” or “Fuck off”) should not inherit
+  // an old web lookup. Allow explicit one-name questions and “and Name” follow-ups.
+  const shortEntityFollowUp = /^(?:and\s+[\p{L}\p{M}'’-]+(?:\s+[\p{L}\p{M}'’-]+)?|[\p{L}\p{M}'’-]+\?)\??$/iu.test(current);
   if (!CURRENT_FOLLOW_UP.test(current) && !(shortEntityFollowUp && !SHORT_ACKNOWLEDGEMENT.test(current))) {
     return { required: false, query: current };
   }
