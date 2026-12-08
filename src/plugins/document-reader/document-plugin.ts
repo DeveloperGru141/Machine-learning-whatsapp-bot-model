@@ -26,6 +26,8 @@ export interface PdfExtractionLimits {
   pdftotextSpawn?: typeof spawn;
   /** Test seam for repairing structurally damaged PDFs; production uses qpdf. */
   qpdfRepair?: (buffer: Buffer) => Promise<Buffer>;
+  /** Test seam for MuPDF's independent xref/trailer reconstruction fallback. */
+  mutoolRepair?: (buffer: Buffer) => Promise<Buffer>;
   /** Internal recursion guard after a single recovery attempt. */
   disableQpdfRepair?: boolean;
 }
@@ -165,7 +167,7 @@ function cleanPdfParserDiagnostic(buffer: Buffer): string {
     .slice(0, 360);
 }
 
-async function repairPdfWithQpdf(buffer: Buffer): Promise<Buffer> {
+async function rewritePdfWithTool(buffer: Buffer, command: 'qpdf' | 'mutool'): Promise<Buffer> {
   const tempDir = await mkdtemp(path.join(os.tmpdir(), 'wa-pdf-repair-'));
   try {
     if (typeof process.getuid === 'function' && process.getuid() === 0) await chown(tempDir, 65534, 65534);
@@ -177,7 +179,10 @@ async function repairPdfWithQpdf(buffer: Buffer): Promise<Buffer> {
       const runUnprivileged = typeof process.getuid === 'function' && process.getuid() === 0;
       let child: ReturnType<typeof spawn>;
       try {
-        child = spawn('qpdf', ['--warning-exit-0', sourcePath, repairedPath], {
+        const args = command === 'qpdf'
+          ? ['--warning-exit-0', sourcePath, repairedPath]
+          : ['clean', '-gggg', sourcePath, repairedPath];
+        child = spawn(command, args, {
           stdio: ['ignore', 'ignore', 'ignore'],
           windowsHide: true,
           env: { PATH: process.env.PATH || '/usr/bin:/bin', LANG: 'C.UTF-8', HOME: '/tmp', TMPDIR: '/tmp' },
@@ -201,11 +206,11 @@ async function repairPdfWithQpdf(buffer: Buffer): Promise<Buffer> {
       }, 20_000);
       timer.unref?.();
       child.on('error', (error: NodeJS.ErrnoException) => finish(error.code === 'ENOENT'
-        ? new Error('PDF structural recovery is unavailable on this server.')
+        ? new Error(`${command} PDF recovery is unavailable on this server.`)
         : new Error('The damaged PDF could not be recovered.')));
       child.on('close', (code) => code === 0
         ? finish()
-        : finish(new Error('QPDF could not recover the PDF structure.')));
+        : finish(new Error(`${command} could not recover the PDF structure.`)));
     });
     const repaired = await import('node:fs/promises').then(({ readFile: read }) => read(repairedPath));
     if (repaired.length === 0 || repaired.length > 30 * 1024 * 1024 || !repaired.subarray(0, 1024).includes(Buffer.from('%PDF-'))) {
@@ -214,6 +219,20 @@ async function repairPdfWithQpdf(buffer: Buffer): Promise<Buffer> {
     return repaired;
   } finally {
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+async function recoverPdfStructure(buffer: Buffer, limits: PdfExtractionLimits): Promise<{ buffer: Buffer; method: string }> {
+  try {
+    return { buffer: limits.qpdfRepair ? await limits.qpdfRepair(buffer) : await rewritePdfWithTool(buffer, 'qpdf'), method: 'QPDF' };
+  } catch (qpdfError) {
+    try {
+      return { buffer: limits.mutoolRepair ? await limits.mutoolRepair(buffer) : await rewritePdfWithTool(buffer, 'mutool'), method: 'MuPDF' };
+    } catch (mutoolError) {
+      const qpdfMessage = String((qpdfError as Error)?.message || 'QPDF recovery failed.').slice(0, 240);
+      const mutoolMessage = String((mutoolError as Error)?.message || 'MuPDF recovery failed.').slice(0, 240);
+      throw new Error(`PDF structure recovery failed (${qpdfMessage}; ${mutoolMessage}).`);
+    }
   }
 }
 
@@ -311,8 +330,15 @@ export async function extractTextFromPdf(buffer: Buffer, limits: PdfExtractionLi
     });
   } catch (error) {
     if (limits.disableQpdfRepair) throw error;
-    const repaired = limits.qpdfRepair ? await limits.qpdfRepair(buffer) : await repairPdfWithQpdf(buffer);
-    return extractTextFromPdf(repaired, { ...limits, disableQpdfRepair: true });
+    try {
+      const recovery = await recoverPdfStructure(buffer, limits);
+      console.warn(`[DocumentReader] Rebuilt a damaged PDF structure with ${recovery.method}.`);
+      return extractTextFromPdf(recovery.buffer, { ...limits, disableQpdfRepair: true });
+    } catch (repairError) {
+      const parserMessage = String((error as Error)?.message || 'Poppler could not read the PDF.').slice(0, 360);
+      const repairMessage = String((repairError as Error)?.message || 'PDF structure recovery failed.').slice(0, 520);
+      throw new Error(`${parserMessage} ${repairMessage}`);
+    }
   }
 
   const extracted = extraction.output.toString('utf8');

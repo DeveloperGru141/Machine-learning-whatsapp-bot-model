@@ -114,6 +114,30 @@ async function main() {
   assert.equal(repairCalls, 1, 'A structurally damaged PDF should trigger one bounded recovery attempt.');
   assert.match(recovered, /Recovered course text after xref repair/);
   assert.equal(recoveryAttempts, 2, 'Recovered PDF bytes should be passed through the normal Poppler extraction path.');
+  let mutoolFallbackCalls = 0;
+  let mutoolRetryAttempts = 0;
+  const mutoolRetrySpawn = () => {
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => undefined;
+    mutoolRetryAttempts++;
+    process.nextTick(() => {
+      child.stderr.end(mutoolRetryAttempts === 1 ? 'Syntax Error: missing trailer dictionary' : '');
+      child.stdout.end(mutoolRetryAttempts === 1 ? '' : 'MuPDF reconstructed the damaged course PDF.\f');
+      setImmediate(() => child.emit('close', mutoolRetryAttempts === 1 ? 1 : 0));
+    });
+    return child;
+  };
+  const mutoolRecovered = await extractTextFromPdf(createCompressedPdf('damaged trailer'), {
+    pdftotextSpawn: mutoolRetrySpawn,
+    qpdfRepair: async () => { throw new Error('QPDF could not recover the trailer.'); },
+    mutoolRepair: async () => { mutoolFallbackCalls++; return createCompressedPdf('mutool repair'); },
+  });
+  assert.equal(mutoolFallbackCalls, 1, 'MuPDF recovery must run after the first repair method fails.');
+  assert.match(mutoolRecovered, /MuPDF reconstructed the damaged course PDF/);
+  assert.equal(mutoolRetryAttempts, 2, 'The MuPDF-repaired bytes should re-enter the bounded Poppler extraction path.');
   await assert.rejects(extractTextFromPdf(Buffer.from('not a PDF')), /not a valid PDF/i);
   console.log('✅ PDF reader extracts text, repairs recoverable structures, OCRs sparse pages, and rejects invalid files.');
 }

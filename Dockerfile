@@ -8,6 +8,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
     poppler-utils \
     qpdf \
+    mupdf-tools \
     tesseract-ocr \
     tesseract-ocr-eng \
     ca-certificates \
