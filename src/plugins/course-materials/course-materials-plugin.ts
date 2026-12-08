@@ -21,11 +21,11 @@ export function createCourseMaterialsPlugin(
   const tools: BotTool[] = [
     {
       name: 'search_course_materials',
-      description: 'Searches indexed departmental course PDFs and returns relevant excerpts with exact PDF names and page numbers. Use this as the source of truth for course-specific answers; if no evidence matches, say so instead of inventing course facts.',
+      description: 'Searches indexed departmental course PDFs, Word DOCX files, and native Google Docs, returning relevant excerpts with filenames and page numbers. Use this as the source of truth for course-specific answers; if no evidence matches, say so instead of inventing course facts.',
       parameters: {
         type: 'object',
         properties: {
-          query: { type: 'string', minLength: 3, maxLength: 1000, description: 'The question or concept to find in the departmental course PDFs.' },
+          query: { type: 'string', minLength: 3, maxLength: 1000, description: 'The question or concept to find in departmental PDFs, Word documents, or Google Docs.' },
         },
         required: ['query'],
       },
@@ -43,27 +43,27 @@ export function createCourseMaterialsPlugin(
             if (overview?.excerptCount) {
               return {
                 success: true,
-                message: `The exact wording did not match indexed chunks. ${overview.documentCount} PDF(s) are indexed for ${courseScope}; these page-labelled excerpts cover ${overview.excerptCount} of them. Use only the supplied evidence, cite each PDF and page, and do not present this sample as a complete syllabus.`,
+              message: `The exact wording did not match indexed chunks. ${overview.documentCount} course document(s) are indexed for ${courseScope}; these page-labelled excerpts cover ${overview.excerptCount} of them. Use only the supplied evidence, cite each filename and page, and do not present this sample as a complete syllabus.`,
                 data: overview.text,
               };
             }
             if (overview) {
-              return { success: true, message: `${overview.documentCount} PDF(s) are indexed for ${courseScope}, but they have no extracted searchable text. Do not say the folder is empty or ask the student to re-upload; report that text extraction needs attention.`, data: { documentCount: overview.documentCount, excerptCount: 0 } };
+              return { success: true, message: `${overview.documentCount} course document(s) are indexed for ${courseScope}, but they have no extracted searchable text. Do not say the folder is empty or ask the student to re-upload; report that text extraction needs attention.`, data: { documentCount: overview.documentCount, excerptCount: 0 } };
             }
           }
-          return { success: true, message: 'No strong text match was found for that query. This does not prove that the course PDFs are absent. Check list_course_pdfs for the active course before describing its index or asking anyone to upload files.', data: { results: [] } };
+          return { success: true, message: 'No strong text match was found for that query. This does not prove that course materials are absent. Check list_course_pdfs for the active course before describing its index or asking anyone to upload files.', data: { results: [] } };
         }
         const excerpts = results.map((row, index) => `Excerpt ${index + 1} — ${row.coursePath ? `${row.coursePath} / ` : ''}${row.name}, page ${row.pageStart}${row.pageEnd !== row.pageStart ? `-${row.pageEnd}` : ''}\n${row.text.slice(0, 1_000)}`);
         return {
           success: true,
-          message: `Found ${results.length} relevant excerpt(s) in the indexed departmental course PDFs. Cite the exact PDF filename and page number in your answer.\n\n${excerpts.join('\n\n')}`,
+          message: `Found ${results.length} relevant excerpt(s) in the indexed departmental course materials. Cite the exact filename and page number in your answer.\n\n${excerpts.join('\n\n')}`,
           data: { sources: results.map(({ fileId, name, coursePath, pageStart, pageEnd, score }) => ({ fileId, name, coursePath, pageStart, pageEnd, score })) },
         };
       },
     },
     {
       name: 'list_course_pdfs',
-      description: 'Lists indexed departmental PDFs. Pass course_or_folder to restrict results to that course folder or course code; do not claim files are present unless they appear in this result.',
+      description: 'Lists indexed departmental PDFs, Word documents, and native Google Docs. Pass course_or_folder to restrict results to that course folder or course code; do not claim files are present unless they appear in this result.',
       parameters: {
         type: 'object',
         properties: {
@@ -77,15 +77,15 @@ export function createCourseMaterialsPlugin(
           .find((value) => typeof value === 'string' && value.trim())?.trim() || '';
         const files = await service.listDocuments(scope || undefined);
         return files.length
-          ? { success: true, message: `${scope ? `Indexed PDFs matching "${scope}"` : 'Indexed course PDFs'} (${files.length}):\n${files.map((file) => `- ${file.coursePath ? `${file.coursePath} / ` : ''}${file.name}`).join('\n')}`, data: { count: files.length, courseOrFolder: scope || null } }
+          ? { success: true, message: `${scope ? `Indexed course documents matching "${scope}"` : 'Indexed course documents'} (${files.length}):\n${files.map((file) => `- ${file.coursePath ? `${file.coursePath} / ` : ''}${file.name}`).join('\n')}`, data: { count: files.length, courseOrFolder: scope || null } }
           : { success: true, message: scope
-            ? `No indexed course PDFs match "${scope}". I have not verified that folder's contents.`
-            : 'No course PDFs have been indexed yet. The Google Drive adapter may need its folder and service-account credentials configured.', data: { count: 0, courseOrFolder: scope || null } };
+            ? `No indexed course documents match "${scope}". I have not verified that folder's contents.`
+            : 'No course documents have been indexed yet. The Google Drive adapter may need its folder and credentials configured.', data: { count: 0, courseOrFolder: scope || null } };
       },
     },
     {
       name: 'course_pdf_sync_status',
-      description: 'Reports which departmental Drive PDFs downloaded and indexed successfully, and which ones failed or still have stale indexed content.',
+      description: 'Reports which departmental Drive PDFs, Word documents, and native Google Docs downloaded and indexed successfully, and which files failed or still have stale indexed content.',
       parameters: { type: 'object', properties: {} },
       execute: async (): Promise<ToolResult> => {
         const statuses = await service.getSyncFileStatuses(500);
@@ -97,9 +97,9 @@ export function createCourseMaterialsPlugin(
         const failedIndexes = statuses.filter((file) => file.indexStatus === 'failed');
         const stale = statuses.filter((file) => file.indexStatus === 'stale');
         const lines = [
-          `Drive PDF status: ${statuses.length} recorded; ${indexed.length} searchable; ${failedDownloads.length} download failures; ${failedIndexes.length} downloaded but not indexed; ${stale.length} with an older searchable version.`,
+          `Drive course-material status: ${statuses.length} recorded; ${indexed.length} searchable; ${failedDownloads.length} download failures; ${failedIndexes.length} downloaded but not indexed; ${stale.length} with an older searchable version.`,
         ];
-        if (indexed.length) lines.push(`Searchable PDFs:\n${indexed.slice(0, 20).map((file) => `- ${file.coursePath ? `${file.coursePath} / ` : ''}${file.name}${file.downloadedBytes ? ` (${file.downloadedBytes.toLocaleString()} bytes)` : ''}`).join('\n')}`);
+        if (indexed.length) lines.push(`Searchable course materials:\n${indexed.slice(0, 20).map((file) => `- ${file.coursePath ? `${file.coursePath} / ` : ''}${file.name}${file.downloadedBytes ? ` (${file.downloadedBytes.toLocaleString()} bytes)` : ''}`).join('\n')}`);
         const needsAttention = statuses.filter((file) => file.indexStatus !== 'indexed');
         if (needsAttention.length) {
           lines.push(`Needs attention:\n${needsAttention.slice(0, 20).map((file) => `- ${file.coursePath ? `${file.coursePath} / ` : ''}${file.name}: ${file.errorMessage || (file.indexStatus === 'pending' ? 'download succeeded; indexing is pending' : file.indexStatus)}`).join('\n')}`);
@@ -110,11 +110,11 @@ export function createCourseMaterialsPlugin(
     },
     {
       name: 'summarize_course_pdf',
-      description: 'Builds source material from an indexed departmental PDF. Identify it by filename/title or course_folder; if a folder contains multiple PDFs, list them and ask which file to summarize.',
+      description: 'Builds source material from an indexed departmental course document (PDF, Word DOCX, or Google Doc). Identify it by filename/title or course_folder; if a folder contains multiple files, list them and ask which one to summarize.',
       parameters: {
         type: 'object',
         properties: {
-          file_name: { type: 'string', minLength: 2, maxLength: 180, description: 'Name, distinctive title, or full course path of the indexed PDF to summarize.' },
+          file_name: { type: 'string', minLength: 2, maxLength: 180, description: 'Name, distinctive title, or full course path of the indexed course document to summarize.' },
           course_folder: { type: 'string', minLength: 2, maxLength: 180, description: 'Course code or folder name that narrows the PDF to summarize.' },
         },
       },
@@ -123,19 +123,19 @@ export function createCourseMaterialsPlugin(
         const courseFolder = typeof args.course_folder === 'string' ? args.course_folder.trim() : '';
         if (!requestedFile && courseFolder) {
           const files = await service.listDocuments(courseFolder);
-          if (files.length === 0) return { success: false, message: `No indexed PDFs match the course folder "${courseFolder}".` };
+          if (files.length === 0) return { success: false, message: `No indexed course documents match the folder "${courseFolder}".` };
           if (files.length > 1) {
             const choices = files.slice(0, 12).map((file) => `${file.coursePath ? `${file.coursePath} / ` : ''}${file.name}`);
-            return { success: false, message: `That course folder has multiple indexed PDFs. Ask which one to summarize: ${choices.join('; ')}` };
+            return { success: false, message: `That course folder has multiple indexed documents. Ask which one to summarize: ${choices.join('; ')}` };
           }
           requestedFile = `${files[0].coursePath ? `${files[0].coursePath} / ` : ''}${files[0].name}`;
         }
         if (requestedFile.length < 2) {
-          return { success: false, message: 'Please name the course PDF or course folder you want summarized.' };
+          return { success: false, message: 'Please name the course document or course folder you want summarized.' };
         }
         const result = await service.getSummarySource(requestedFile);
-        if (result.kind === 'missing') return { success: false, message: `I couldn't find an indexed course PDF matching "${requestedFile}".` };
-        if (result.kind === 'ambiguous') return { success: false, message: `Several course PDFs match. Please choose one: ${result.names.join('; ')}` };
+        if (result.kind === 'missing') return { success: false, message: `I couldn't find an indexed course document matching "${requestedFile}".` };
+        if (result.kind === 'ambiguous') return { success: false, message: `Several course documents match. Please choose one: ${result.names.join('; ')}` };
         const source = result.source;
         const pageLabel = source.pageStart === source.pageEnd ? `page ${source.pageStart}` : `pages ${source.pageStart}-${source.pageEnd}`;
         const coverage = source.complete
@@ -150,7 +150,7 @@ export function createCourseMaterialsPlugin(
     },
     {
       name: 'start_course_drill',
-      description: 'Starts one randomized, source-grounded exam-practice question from an indexed course PDF. Ask only one question and do not reveal its answer; use the saved source to grade the student’s next reply.',
+      description: 'Starts one randomized, source-grounded exam-practice question from an indexed course document. Ask only one question and do not reveal its answer; use the saved source to grade the student’s next reply.',
       parameters: {
         type: 'object',
         properties: {
@@ -163,9 +163,9 @@ export function createCourseMaterialsPlugin(
         if (!source) {
           if (focus) {
             const resolved = await service.resolveDocument(focus);
-            if (resolved.kind === 'ambiguous') return { success: false, message: `Several PDFs match that focus: ${resolved.names.join('; ')}` };
+            if (resolved.kind === 'ambiguous') return { success: false, message: `Several course documents match that focus: ${resolved.names.join('; ')}` };
           }
-          return { success: false, message: 'There is no indexed course material for that drill yet. Sync the Drive PDFs first or choose a different course/PDF.' };
+          return { success: false, message: 'There is no indexed course material for that drill yet. Sync the Drive materials first or choose a different course/document.' };
         }
         await service.setPendingStudyDrill(ctx.chatJid, source);
         const pages = source.pageStart === source.pageEnd ? `page ${source.pageStart}` : `pages ${source.pageStart}-${source.pageEnd}`;
@@ -185,7 +185,7 @@ export function createCourseMaterialsPlugin(
         const isOwner = userProfileManager.isOwner(ctx.senderJid, ctx.senderName) || await userProfileManager.isConfiguredOwnerAlias(ctx.senderJid);
         if (!isOwner) return { success: false, message: 'Only the bot owner can approve automatic study posts in a group.' };
         await studyCheckInService.allowGroup(ctx.chatJid, ctx.senderJid);
-        return { success: true, message: 'This group is approved for automatic study quizzes and reminders. They will start after a course discussion matches an indexed PDF. Only approved groups can receive these automatic posts.' };
+        return { success: true, message: 'This group is approved for automatic study quizzes and reminders. They will start after a course discussion matches an indexed course document. Only approved groups can receive these automatic posts.' };
       },
     },
     {
@@ -223,7 +223,7 @@ export function createCourseMaterialsPlugin(
         const resumed = await studyCheckInService.resume(ctx.chatJid);
         return resumed
           ? { success: true, message: 'Automatic study check-ins are back on. I’ll send a source-grounded quiz or playful study check-up at a randomized interval of about two hours.' }
-          : { success: true, message: 'There is no recent course-study schedule to resume yet. Discuss an indexed course PDF with me first.' };
+          : { success: true, message: 'There is no recent course-study schedule to resume yet. Discuss an indexed course document with me first.' };
       },
     },
     {
@@ -253,13 +253,24 @@ export function createCourseMaterialsPlugin(
     },
     {
       name: 'sync_course_materials',
-      description: 'Refreshes the departmental course PDF index from the configured Google Drive folder. Owner-only maintenance action.',
+      description: 'Refreshes the departmental PDF, Word DOCX, and native Google Docs index from the configured Google Drive folder. Owner-only maintenance action.',
       parameters: { type: 'object', properties: {} },
       execute: async (_args: unknown, ctx: ExecutionContext): Promise<ToolResult> => {
         if (!userProfileManager.isOwner(ctx.senderJid, ctx.senderName)) return { success: false, message: 'Only the bot owner can refresh the course-material index.' };
         if (!configured) return { success: false, message: 'Google Drive is not configured. Set the folder ID and either the Apps Script URL/token or mount a service-account JSON secret file.' };
         const summary = await service.syncFromDrive();
-        return { success: true, message: `Course PDF index refreshed: ${summary.listed} listed, ${summary.downloaded} downloaded now, ${summary.indexed} indexed, ${summary.skipped} unchanged, ${summary.downloadFailures} download failures, ${summary.indexFailures} indexing failures, ${summary.removed} removed.`, data: summary };
+        return { success: true, message: `Course-material index refreshed: ${summary.listed} listed, ${summary.downloaded} downloaded now, ${summary.indexed} indexed, ${summary.skipped} unchanged, ${summary.downloadFailures} download failures, ${summary.indexFailures} indexing failures, ${summary.removed} removed.`, data: summary };
+      },
+    },
+    {
+      name: 'sync_course_word_documents',
+      description: 'Owner-only ingestion action that scans Drive and indexes or refreshes Word DOCX course documents without pruning any PDF or other Drive index records.',
+      parameters: { type: 'object', properties: {} },
+      execute: async (_args: unknown, ctx: ExecutionContext): Promise<ToolResult> => {
+        if (!userProfileManager.isOwner(ctx.senderJid, ctx.senderName)) return { success: false, message: 'Only the bot owner can refresh the course-material index.' };
+        if (!configured) return { success: false, message: 'Google Drive is not configured. Set the folder ID and either the Apps Script URL/token or mount a service-account JSON secret file.' };
+        const summary = await service.syncWordDocumentsFromDrive();
+        return { success: true, message: `Word DOCX ingestion complete: ${summary.listed} listed, ${summary.downloaded} downloaded, ${summary.indexed} indexed, ${summary.skipped} unchanged, ${summary.downloadFailures} download failures, ${summary.indexFailures} indexing failures.`, data: summary };
       },
     },
   ];
@@ -267,7 +278,7 @@ export function createCourseMaterialsPlugin(
   return {
     name: 'CourseMaterials',
     version: '1.0.0',
-    description: 'Read-only Google Drive adapter, course PDF indexing, grounded retrieval, and PDF delivery.',
+    description: 'Read-only Google Drive adapter, course PDF and Word document indexing, grounded retrieval, and PDF delivery.',
     tools,
     onLoad: async () => {
       if (!configured) {

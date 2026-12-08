@@ -4,6 +4,7 @@ import { createSign } from 'node:crypto';
 
 export const GOOGLE_PDF_MIME = 'application/pdf';
 export const GOOGLE_DOC_MIME = 'application/vnd.google-apps.document';
+export const WORD_DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.readonly';
 const TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token';
 const DRIVE_API = 'https://www.googleapis.com/drive/v3';
@@ -11,6 +12,7 @@ const MAX_DRIVE_FILES = 500;
 const MAX_DRIVE_FOLDERS = 500;
 const MAX_DRIVE_LISTING_ENTRIES = 5_000;
 const MAX_PDF_BYTES = 25 * 1024 * 1024;
+const MAX_WORD_BYTES = 25 * 1024 * 1024;
 
 export interface DriveCourseFile {
   id: string;
@@ -43,6 +45,7 @@ export interface CourseDriveSource {
   isConfigured(): boolean;
   listCoursePdfs(): Promise<DriveCourseFile[]>;
   downloadPdf(file: Pick<DriveCourseFile, 'id' | 'mimeType' | 'size'>): Promise<Buffer>;
+  downloadCourseFile?(file: Pick<DriveCourseFile, 'id' | 'mimeType' | 'size'>): Promise<Buffer>;
   isLastListingComplete?(): boolean;
 }
 
@@ -61,10 +64,10 @@ function safeFolderSegment(value: string): string {
 
 async function readBounded(response: Response, limit: number): Promise<Buffer> {
   const declaredLength = Number(response.headers.get('content-length') || 0);
-  if (declaredLength > limit) throw new Error('Course PDF exceeds the configured download size limit.');
+  if (declaredLength > limit) throw new Error('Course file exceeds the configured download size limit.');
   if (!response.body) {
     const buffer = Buffer.from(await response.arrayBuffer());
-    if (buffer.length > limit) throw new Error('Course PDF exceeds the configured download size limit.');
+    if (buffer.length > limit) throw new Error('Course file exceeds the configured download size limit.');
     return buffer;
   }
 
@@ -78,7 +81,7 @@ async function readBounded(response: Response, limit: number): Promise<Buffer> {
       total += value.byteLength;
       if (total > limit) {
         await reader.cancel().catch(() => {});
-        throw new Error('Course PDF exceeds the configured download size limit.');
+        throw new Error('Course file exceeds the configured download size limit.');
       }
       chunks.push(Buffer.from(value));
     }
@@ -196,7 +199,7 @@ export class GoogleDriveAdapter implements CourseDriveSource {
       { id: validateFileId(this.options.folderId), coursePath: '' },
     ];
     const visitedFolders = new Set<string>();
-    const supportedTypes = new Set([GOOGLE_PDF_MIME, GOOGLE_DOC_MIME]);
+    const supportedTypes = new Set([GOOGLE_PDF_MIME, GOOGLE_DOC_MIME, WORD_DOCX_MIME]);
     let scannedEntries = 0;
 
     // Walk nested folders too, so departments can organize materials by course.
@@ -206,7 +209,7 @@ export class GoogleDriveAdapter implements CourseDriveSource {
       if (visitedFolders.has(parentId)) continue;
       visitedFolders.add(parentId);
       let pageToken = '';
-      const query = `trashed = false and '${parentId}' in parents and (mimeType = '${GOOGLE_PDF_MIME}' or mimeType = '${GOOGLE_DOC_MIME}' or mimeType = 'application/vnd.google-apps.folder')`;
+      const query = `trashed = false and '${parentId}' in parents and (mimeType = '${GOOGLE_PDF_MIME}' or mimeType = '${GOOGLE_DOC_MIME}' or mimeType = '${WORD_DOCX_MIME}' or mimeType = 'application/vnd.google-apps.folder')`;
 
       do {
         const url = new URL(`${DRIVE_API}/files`);
@@ -257,22 +260,30 @@ export class GoogleDriveAdapter implements CourseDriveSource {
     return files;
   }
 
-  public async downloadPdf(file: Pick<DriveCourseFile, 'id' | 'mimeType' | 'size'>): Promise<Buffer> {
+  public async downloadCourseFile(file: Pick<DriveCourseFile, 'id' | 'mimeType' | 'size'>): Promise<Buffer> {
     const id = validateFileId(file.id);
     const endpoint = file.mimeType === GOOGLE_DOC_MIME
       ? `${DRIVE_API}/files/${encodeURIComponent(id)}/export`
       : `${DRIVE_API}/files/${encodeURIComponent(id)}`;
     const url = new URL(endpoint);
+    const expectedMime = file.mimeType === GOOGLE_DOC_MIME ? GOOGLE_PDF_MIME : file.mimeType;
     if (file.mimeType === GOOGLE_DOC_MIME) url.searchParams.set('mimeType', GOOGLE_PDF_MIME);
-    else if (file.mimeType === GOOGLE_PDF_MIME) url.searchParams.set('alt', 'media');
-    else throw new Error('Only PDF files and native Google Docs can be downloaded as course PDFs.');
+    else if (file.mimeType === GOOGLE_PDF_MIME || file.mimeType === WORD_DOCX_MIME) url.searchParams.set('alt', 'media');
+    else throw new Error('Only PDFs, DOCX files, and native Google Docs can be downloaded as course materials.');
 
     const response = await this.driveFetch(url);
-    if (!response.ok) throw new Error(`Google Drive PDF download failed with HTTP ${response.status}.`);
-    const buffer = await readBounded(response, MAX_PDF_BYTES);
-    if (buffer.subarray(0, 1024).indexOf(Buffer.from('%PDF-')) < 0) {
+    if (!response.ok) throw new Error(`Google Drive course file download failed with HTTP ${response.status}.`);
+    const buffer = await readBounded(response, file.mimeType === WORD_DOCX_MIME ? MAX_WORD_BYTES : MAX_PDF_BYTES);
+    if (expectedMime === GOOGLE_PDF_MIME && buffer.subarray(0, 1024).indexOf(Buffer.from('%PDF-')) < 0) {
       throw new Error('Google Drive did not return a valid PDF file.');
     }
     return buffer;
+  }
+
+  public downloadPdf(file: Pick<DriveCourseFile, 'id' | 'mimeType' | 'size'>): Promise<Buffer> {
+    if (file.mimeType !== GOOGLE_PDF_MIME && file.mimeType !== GOOGLE_DOC_MIME) {
+      throw new Error('Only PDFs and native Google Docs can be downloaded as course PDFs.');
+    }
+    return this.downloadCourseFile(file);
   }
 }

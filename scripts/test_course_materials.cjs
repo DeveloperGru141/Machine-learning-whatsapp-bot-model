@@ -9,10 +9,11 @@ function pdfBytes(label) {
 }
 
 async function testGoogleDriveAdapter() {
-  const { GoogleDriveAdapter, GOOGLE_PDF_MIME, GOOGLE_DOC_MIME } = await import('../dist/plugins/course-materials/google-drive-adapter.js');
+  const { GoogleDriveAdapter, GOOGLE_PDF_MIME, GOOGLE_DOC_MIME, WORD_DOCX_MIME } = await import('../dist/plugins/course-materials/google-drive-adapter.js');
   const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
   const requests = [];
   const pdf = pdfBytes('adapter pdf bytes');
+  const docx = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00]);
   const adapter = new GoogleDriveAdapter({
     folderId: 'department-folder-123',
     credentialsFile: '/unused/injected-credential-loader.json',
@@ -39,12 +40,14 @@ async function testGoogleDriveAdapter() {
         if (query.includes('course_folder_123')) {
           return Response.json({ files: [
             { id: 'nested_course_pdf', name: 'CSC 303 Networks.pdf', mimeType: GOOGLE_PDF_MIME, size: String(pdf.length), md5Checksum: 'nested' },
+            { id: 'nested_word_docx', name: 'CSC 303 Lab.docx', mimeType: WORD_DOCX_MIME, size: String(docx.length), md5Checksum: 'docx' },
             { id: 'week_folder_456', name: 'Week 1', mimeType: 'application/vnd.google-apps.folder' },
           ] });
         }
         return Response.json({ files: [
           { id: 'course_pdf_123', name: 'CSC 301 Algorithms.pdf', mimeType: GOOGLE_PDF_MIME, size: String(pdf.length), md5Checksum: 'a1' },
           { id: 'course_doc_123', name: 'CSC 302 Lab Notes', mimeType: GOOGLE_DOC_MIME, modifiedTime: '2026-12-01T10:00:00Z' },
+          { id: 'course_word_123', name: 'CSC 302 Seminar.docx', mimeType: WORD_DOCX_MIME, size: String(docx.length), md5Checksum: 'word1' },
           { id: 'course_folder_123', name: 'Networking Course', mimeType: 'application/vnd.google-apps.folder' },
           { id: 'ignored_sheet', name: 'Not a PDF', mimeType: 'application/vnd.google-apps.spreadsheet' },
         ] });
@@ -54,17 +57,21 @@ async function testGoogleDriveAdapter() {
         assert.equal(url.searchParams.get('mimeType'), GOOGLE_PDF_MIME);
         return new Response(pdf);
       }
+      if (url.pathname.endsWith('/course_word_123') || url.pathname.endsWith('/nested_word_docx')) return new Response(docx);
       return new Response('not found', { status: 404 });
     },
   });
 
   const files = await adapter.listCoursePdfs();
-  assert.deepEqual(files.map((file) => file.id), ['course_pdf_123', 'course_doc_123', 'nested_course_pdf', 'nested_week_pdf']);
+  assert.deepEqual(files.map((file) => file.id), ['course_pdf_123', 'course_doc_123', 'course_word_123', 'nested_course_pdf', 'nested_word_docx', 'nested_week_pdf']);
   assert.equal(files.find((file) => file.id === 'course_pdf_123').coursePath, '', 'Root files should have an empty relative course path.');
   assert.equal(files.find((file) => file.id === 'nested_course_pdf').coursePath, 'Networking Course');
   assert.equal(files.find((file) => file.id === 'nested_week_pdf').coursePath, 'Networking Course / Week 1');
+  assert.equal(files.find((file) => file.id === 'nested_word_docx').coursePath, 'Networking Course');
   assert.equal((await adapter.downloadPdf(files[0])).toString(), pdf.toString());
   assert.equal((await adapter.downloadPdf(files[1])).toString(), pdf.toString());
+  assert.deepEqual(await adapter.downloadCourseFile(files.find((file) => file.id === 'course_word_123')), docx);
+  assert.deepEqual(await adapter.downloadCourseFile(files.find((file) => file.id === 'nested_word_docx')), docx);
   assert.equal(requests.filter(({ url }) => url.href === 'https://oauth2.googleapis.com/token').length, 1,
     'Service-account token should be cached between Drive API calls.');
   await assert.rejects(adapter.downloadPdf({ id: '../secret', mimeType: GOOGLE_PDF_MIME }), /invalid file identifier/i);
@@ -98,8 +105,9 @@ async function testGoogleDriveAdapter() {
 
 async function testAppsScriptDriveAdapter() {
   const { AppsScriptDriveAdapter } = await import('../dist/plugins/course-materials/apps-script-drive-adapter.js');
-  const { GOOGLE_PDF_MIME, GOOGLE_DOC_MIME } = await import('../dist/plugins/course-materials/google-drive-adapter.js');
+  const { GOOGLE_PDF_MIME, GOOGLE_DOC_MIME, WORD_DOCX_MIME } = await import('../dist/plugins/course-materials/google-drive-adapter.js');
   const pdf = pdfBytes('apps script bridge pdf');
+  const docx = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00]);
   const requests = [];
   const adapter = new AppsScriptDriveAdapter({
     endpoint: 'https://script.google.com/macros/s/deployment_123/exec',
@@ -116,7 +124,11 @@ async function testAppsScriptDriveAdapter() {
       if (body.action === 'list') return Response.json({ ok: true, complete: true, files: [
         { id: 'apps_script_pdf_123', name: 'Networks.pdf', coursePath: 'CSC 401', mimeType: GOOGLE_PDF_MIME, size: pdf.length, modifiedTime: '2026-12-04T12:00:00.000Z' },
         { id: 'apps_script_doc_123', name: 'CSC 402 Lab Notes', mimeType: GOOGLE_DOC_MIME, size: 0, modifiedTime: '2026-12-04T12:00:00.000Z' },
+        { id: 'apps_script_word_123', name: 'CSC 402 Handout.docx', mimeType: WORD_DOCX_MIME, size: docx.length, modifiedTime: '2026-12-04T12:00:00.000Z' },
       ] });
+      if (body.action === 'download' && body.fileId === 'apps_script_word_123') {
+        return Response.json({ ok: true, mimeType: WORD_DOCX_MIME, dataBase64: docx.toString('base64') });
+      }
       assert.equal(body.action, 'download');
       assert.equal(body.fileId, 'apps_script_pdf_123');
       return Response.json({ ok: true, mimeType: GOOGLE_PDF_MIME, dataBase64: pdf.toString('base64') });
@@ -124,11 +136,12 @@ async function testAppsScriptDriveAdapter() {
   });
   assert.equal(adapter.isConfigured(), true);
   const files = await adapter.listCoursePdfs();
-  assert.deepEqual(files.map((file) => file.id), ['apps_script_pdf_123', 'apps_script_doc_123']);
+  assert.deepEqual(files.map((file) => file.id), ['apps_script_pdf_123', 'apps_script_doc_123', 'apps_script_word_123']);
   assert.equal(files[0].coursePath, 'CSC 401', 'The Apps Script adapter should preserve the nested course folder path.');
   assert.equal(adapter.isLastListingComplete(), true);
   assert.equal((await adapter.downloadPdf(files[0])).toString(), pdf.toString());
-  assert.deepEqual(requests.map((request) => request.action), ['list', 'download']);
+  assert.deepEqual(await adapter.downloadCourseFile(files[2]), docx, 'The Apps Script adapter should return original DOCX bytes for Word ingestion.');
+  assert.deepEqual(requests.map((request) => request.action), ['list', 'download', 'download']);
 
   const largePdf = Buffer.alloc(10 * 1024 * 1024 + 73, 0x62);
   Buffer.from('%PDF-1.7\n').copy(largePdf);
@@ -328,6 +341,37 @@ function testAppsScriptBridgeErrorHandling() {
   assert.equal(success.ok, true, 'A valid in-folder PDF should still download through the bridge.');
   assert.equal(Buffer.from(success.dataBase64, 'base64').toString(), '%PDF-1.4 test');
 
+  const wordBytes = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00]);
+  const wordFile = {
+    getParents: () => appsScriptIterator([rootFolder]),
+    getMimeType: () => 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    getBlob: () => ({ getBytes: () => wordBytes }),
+  };
+  const wordBridge = loadAppsScriptBridge(() => wordFile);
+  const wordSuccess = JSON.parse(wordBridge.doPost({
+    postData: { contents: JSON.stringify({
+      action: 'download', fileId: 'valid-looking-word-file-id', token: 'bridge-test-secret', folderId: 'department-folder-123',
+    }) },
+  }).text);
+  assert.equal(wordSuccess.mimeType, 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+  assert.deepEqual(Buffer.from(wordSuccess.dataBase64, 'base64'), wordBytes,
+    'The Apps Script bridge should return original DOCX bytes and their MIME type.');
+
+  const listedWordFile = {
+    getId: () => 'listed-word-file-123',
+    getName: () => 'ENT 211 Handout.docx',
+    getMimeType: () => 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    getSize: () => wordBytes.length,
+    getLastUpdated: () => new Date('2026-12-01T00:00:00Z'),
+    getUrl: () => 'https://drive.google.com/file/d/listed-word-file-123/view',
+  };
+  const wordListBridge = loadAppsScriptBridge(() => listedWordFile, {
+    getFolderById: () => ({ getFiles: () => appsScriptIterator([listedWordFile]), getFolders: () => appsScriptIterator([]) }),
+  });
+  assert.equal(wordListBridge.listCourseFiles('department-folder-123').files[0].mimeType,
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    'Apps Script folder listings must include Word DOCX files for course ingestion.');
+
   const quotaBridge = loadAppsScriptBridge(() => ({
     getParents: () => appsScriptIterator([rootFolder]),
     getMimeType: () => 'application/pdf',
@@ -498,7 +542,7 @@ async function testPdfParserDiagnostics() {
     return child;
   };
   await assert.rejects(
-    extractTextFromPdf(pdfBytes('malformed file'), { pdftotextSpawn: diagnosticSpawn }),
+    extractTextFromPdf(pdfBytes('malformed file'), { pdftotextSpawn: diagnosticSpawn, disableQpdfRepair: true }),
     /The PDF could not be read by Poppler: Syntax Error: synthetic missing trailer dictionary/,
     'PDF index failures should retain a short sanitized parser diagnostic for troubleshooting.'
   );
@@ -613,6 +657,35 @@ async function main() {
   const unchanged = await service.syncFromDrive();
   assert.equal(unchanged.skipped, 4);
   assert.equal(downloadCalls, 4, 'Unchanged Drive PDFs should not be downloaded again.');
+
+  const wordFile = {
+    id: `course_word_${suffix}`,
+    name: `ENT 211 Handout ${suffix}.docx`,
+    coursePath: 'ENT 211',
+    mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    size: 8,
+    modifiedTime: '2026-12-02T10:00:00Z',
+    md5Checksum: 'word-v1',
+  };
+  const wordDrive = {
+    isConfigured: () => true,
+    listCoursePdfs: async () => [wordFile],
+    downloadPdf: async (file) => {
+      assert.equal(file.mimeType, wordFile.mimeType, 'The Word ingestion path should pass the DOCX MIME type through the Drive adapter.');
+      return Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00]);
+    },
+  };
+  const wordService = new CourseMaterialService(wordDrive, async () => {
+    throw new Error('DOCX ingestion must use the Word extractor rather than Poppler.');
+  }, () => 0, () => 'ENT 211 discusses entrepreneurship, opportunity recognition, and small business planning.');
+  const wordSync = await wordService.syncWordDocumentsFromDrive();
+  assert.deepEqual({ listed: wordSync.listed, downloaded: wordSync.downloaded, indexed: wordSync.indexed, removed: wordSync.removed },
+    { listed: 1, downloaded: 1, indexed: 1, removed: 0 });
+  assert.match((await wordService.getRelevantContext('ENT 211 opportunity recognition')), /ENT 211 Handout/);
+  assert.match((await wordService.getRelevantContext('ENT 211 opportunity recognition')), /opportunity recognition/);
+  assert((await service.listDocuments()).some((file) => file.fileId === fileA.id),
+    'A DOCX-only sync must not prune PDF documents that were absent from that filtered sync inventory.');
+
   fileC.coursePath = 'IFT 201 / Week 1';
   const movedFolder = await service.syncFromDrive();
   assert.equal(movedFolder.skipped, 4, 'Moving a Drive PDF between folders should not force a byte-for-byte re-download.');
@@ -668,6 +741,7 @@ async function main() {
   assert((await namesFor('Send me the CSC 301 Algorithms PDF')).includes('send_course_pdf'));
   assert((await namesFor('Which course PDFs are available?')).includes('list_course_pdfs'));
   assert((await namesFor('Sync the course materials from Drive')).includes('sync_course_materials'));
+  assert((await namesFor('Index the Word documents from Drive')).includes('sync_course_word_documents'));
   assert((await namesFor('Summarize the CSC 301 Algorithms PDF in simple terms')).includes('summarize_course_pdf'));
   const attachedPdfTools = await namesFor('Summarize this PDF in simple terms');
   assert(attachedPdfTools.includes('read_document'));
@@ -736,7 +810,7 @@ async function main() {
   assert.match(searchResult.message, /page 1/i);
   const topicOverviewResult = await searchTool.execute({ query: 'What topics are under the course IFT 201?' }, ownerContext);
   assert.equal(topicOverviewResult.success, true);
-  assert.match(topicOverviewResult.message, /PDF\(s\) are indexed for IFT 201/i,
+  assert.match(topicOverviewResult.message, /course document\(s\) are indexed for IFT 201/i,
     'A lexical miss should check and report indexed course documents before claiming the course is missing.');
   assert.match(topicOverviewResult.data, /IFT 201 \/ .*Lecture 01/);
   assert.match(topicOverviewResult.data, /startups validate a business idea/i,
@@ -770,7 +844,7 @@ async function main() {
   const statusTool = plugin.tools.find((tool) => tool.name === 'course_pdf_sync_status');
   const statusResult = await statusTool.execute({}, ownerContext);
   assert.equal(statusResult.success, true);
-  assert.match(statusResult.message, /Searchable PDFs/);
+  assert.match(statusResult.message, /Searchable course materials/);
   await service.clearPendingStudyDrill(ownerContext.chatJid);
   const sendTool = plugin.tools.find((tool) => tool.name === 'send_course_pdf');
   const sendResult = await sendTool.execute({ file_name: fileB.name }, ownerContext);

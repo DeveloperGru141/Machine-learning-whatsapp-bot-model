@@ -1,6 +1,7 @@
 const COURSE_FOLDER_ID = 'REPLACE_WITH_THE_DEPARTMENT_COURSE_FOLDER_ID';
 const DRIVE_PDF_MIME = 'application/pdf';
 const DRIVE_DOC_MIME = 'application/vnd.google-apps.document';
+const DRIVE_DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 const DRIVE_FOLDER_MIME = 'application/vnd.google-apps.folder';
 const MAX_FILES = 500;
 const MAX_FOLDERS = 500;
@@ -68,7 +69,7 @@ function doPost(event) {
       if (typeof request.fileId !== 'string' || !/^[A-Za-z0-9_-]{5,200}$/.test(request.fileId)) {
         return jsonOutput({ ok: false, error: 'invalid_file' });
       }
-      return jsonOutput({ ok: true, ...downloadCoursePdf(folderId, request.fileId) });
+      return jsonOutput({ ok: true, ...downloadCourseFile(folderId, request.fileId) });
     }
     if (request.action === 'download_chunk') {
       if (typeof request.fileId !== 'string' || !/^[A-Za-z0-9_-]{5,200}$/.test(request.fileId) ||
@@ -123,7 +124,7 @@ function listCourseFiles(rootFolderId) {
       }
       const file = iterator.next();
       const mimeType = file.getMimeType();
-      if (mimeType !== DRIVE_PDF_MIME && mimeType !== DRIVE_DOC_MIME) continue;
+      if (mimeType !== DRIVE_PDF_MIME && mimeType !== DRIVE_DOC_MIME && mimeType !== DRIVE_DOCX_MIME) continue;
       files.push({
         id: file.getId(),
         name: file.getName().slice(0, 500),
@@ -160,7 +161,7 @@ function listCourseFiles(rootFolderId) {
   return { files: files, complete: complete };
 }
 
-function downloadCoursePdf(rootFolderId, fileId) {
+function downloadCourseFile(rootFolderId, fileId) {
   const file = getCourseFile(rootFolderId, fileId);
   let originalMimeType;
   try {
@@ -168,9 +169,10 @@ function downloadCoursePdf(rootFolderId, fileId) {
   } catch (error) {
     throw new Error(classifyBridgeFailure(error, 'drive_metadata_failed'));
   }
-  if (originalMimeType !== DRIVE_PDF_MIME && originalMimeType !== DRIVE_DOC_MIME) {
-    throw new Error('Only PDF files and Google Docs are supported.');
+  if (originalMimeType !== DRIVE_PDF_MIME && originalMimeType !== DRIVE_DOC_MIME && originalMimeType !== DRIVE_DOCX_MIME) {
+    throw new Error('Only PDF files, DOCX files, and Google Docs are supported.');
   }
+  const outputMimeType = originalMimeType === DRIVE_DOC_MIME ? DRIVE_PDF_MIME : originalMimeType;
   let bytes;
   try {
     const blob = originalMimeType === DRIVE_DOC_MIME
@@ -180,11 +182,16 @@ function downloadCoursePdf(rootFolderId, fileId) {
   } catch (error) {
     throw new Error(classifyBridgeFailure(error, 'drive_read_failed'));
   }
-  if (bytes.length === 0 || bytes.length > MAX_INLINE_PDF_BYTES) throw new Error('Course PDF exceeds the inline bridge limit.');
+  if (bytes.length === 0 || bytes.length > MAX_INLINE_PDF_BYTES) throw new Error('Course file exceeds the inline bridge limit.');
   return {
-    mimeType: DRIVE_PDF_MIME,
+    mimeType: outputMimeType,
     dataBase64: Utilities.base64Encode(bytes),
   };
+}
+
+// Compatibility wrapper for editor-side diagnostics that still use the old helper name.
+function downloadCoursePdf(rootFolderId, fileId) {
+  return downloadCourseFile(rootFolderId, fileId);
 }
 
 function downloadCoursePdfChunk(rootFolderId, fileId, offset, requestedChunkBytes) {

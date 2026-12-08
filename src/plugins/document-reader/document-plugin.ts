@@ -24,6 +24,10 @@ export interface PdfExtractionLimits {
   ocrPageExtractor?: (buffer: Buffer, pageNumber: number, timeoutMs: number) => Promise<string>;
   /** Test seam for deterministic Poppler failure diagnostics. */
   pdftotextSpawn?: typeof spawn;
+  /** Test seam for repairing structurally damaged PDFs; production uses qpdf. */
+  qpdfRepair?: (buffer: Buffer) => Promise<Buffer>;
+  /** Internal recursion guard after a single recovery attempt. */
+  disableQpdfRepair?: boolean;
 }
 
 const TRANSIENT_SPAWN_ERRORS = new Set(['EAGAIN', 'EMFILE', 'ENFILE', 'ENOMEM']);
@@ -161,6 +165,58 @@ function cleanPdfParserDiagnostic(buffer: Buffer): string {
     .slice(0, 360);
 }
 
+async function repairPdfWithQpdf(buffer: Buffer): Promise<Buffer> {
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), 'wa-pdf-repair-'));
+  try {
+    if (typeof process.getuid === 'function' && process.getuid() === 0) await chown(tempDir, 65534, 65534);
+    const sourcePath = path.join(tempDir, 'source.pdf');
+    const repairedPath = path.join(tempDir, 'repaired.pdf');
+    await writeFile(sourcePath, buffer, { mode: 0o600 });
+    if (typeof process.getuid === 'function' && process.getuid() === 0) await chown(sourcePath, 65534, 65534);
+    await new Promise<void>((resolve, reject) => {
+      const runUnprivileged = typeof process.getuid === 'function' && process.getuid() === 0;
+      let child: ReturnType<typeof spawn>;
+      try {
+        child = spawn('qpdf', ['--warning-exit-0', sourcePath, repairedPath], {
+          stdio: ['ignore', 'ignore', 'ignore'],
+          windowsHide: true,
+          env: { PATH: process.env.PATH || '/usr/bin:/bin', LANG: 'C.UTF-8', HOME: '/tmp', TMPDIR: '/tmp' },
+          ...(runUnprivileged ? { uid: 65534, gid: 65534 } : {}),
+        });
+      } catch (error) {
+        reject(error);
+        return;
+      }
+      let settled = false;
+      const finish = (error?: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (error) reject(error);
+        else resolve();
+      };
+      const timer = setTimeout(() => {
+        child.kill('SIGKILL');
+        finish(new Error('PDF structural recovery reached its time limit.'));
+      }, 20_000);
+      timer.unref?.();
+      child.on('error', (error: NodeJS.ErrnoException) => finish(error.code === 'ENOENT'
+        ? new Error('PDF structural recovery is unavailable on this server.')
+        : new Error('The damaged PDF could not be recovered.')));
+      child.on('close', (code) => code === 0
+        ? finish()
+        : finish(new Error('QPDF could not recover the PDF structure.')));
+    });
+    const repaired = await import('node:fs/promises').then(({ readFile: read }) => read(repairedPath));
+    if (repaired.length === 0 || repaired.length > 30 * 1024 * 1024 || !repaired.subarray(0, 1024).includes(Buffer.from('%PDF-'))) {
+      throw new Error('QPDF returned an invalid or oversized repaired PDF.');
+    }
+    return repaired;
+  } finally {
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
 /** Extracts page text with Poppler and uses bounded Tesseract OCR on sparse/scanned pages. */
 export async function extractTextFromPdf(buffer: Buffer, limits: PdfExtractionLimits = {}): Promise<string> {
   const header = buffer.subarray(0, Math.min(buffer.length, 1024)).toString('latin1');
@@ -175,7 +231,9 @@ export async function extractTextFromPdf(buffer: Buffer, limits: PdfExtractionLi
     ? Math.min(Math.max(1000, limits.ocrTimeoutMs!), 300_000)
     : Math.min(120_000, timeoutMs * 3);
 
-  const extraction = await new Promise<{ output: Buffer; outputLimitReached: boolean }>((resolve, reject) => {
+  let extraction: { output: Buffer; outputLimitReached: boolean };
+  try {
+    extraction = await new Promise<{ output: Buffer; outputLimitReached: boolean }>((resolve, reject) => {
     const runUnprivileged = typeof process.getuid === 'function' && process.getuid() === 0;
     const child = (limits.pdftotextSpawn || spawn)(
       'pdftotext',
@@ -250,7 +308,12 @@ export async function extractTextFromPdf(buffer: Buffer, limits: PdfExtractionLi
       finish(undefined, Buffer.concat(chunks, outputBytes));
     });
     child.stdin.end(buffer);
-  });
+    });
+  } catch (error) {
+    if (limits.disableQpdfRepair) throw error;
+    const repaired = limits.qpdfRepair ? await limits.qpdfRepair(buffer) : await repairPdfWithQpdf(buffer);
+    return extractTextFromPdf(repaired, { ...limits, disableQpdfRepair: true });
+  }
 
   const extracted = extraction.output.toString('utf8');
   const rawPages = extracted.replace(/\r\n/g, '\n').split('\f');

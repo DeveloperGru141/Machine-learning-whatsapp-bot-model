@@ -7,6 +7,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     fonts-dejavu-core \
     ffmpeg \
     poppler-utils \
+    qpdf \
     tesseract-ocr \
     tesseract-ocr-eng \
     ca-certificates \

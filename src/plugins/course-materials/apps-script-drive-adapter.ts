@@ -1,4 +1,4 @@
-import { CourseDriveSource, DriveCourseFile, GOOGLE_DOC_MIME, GOOGLE_PDF_MIME } from './google-drive-adapter.js';
+import { CourseDriveSource, DriveCourseFile, GOOGLE_DOC_MIME, GOOGLE_PDF_MIME, WORD_DOCX_MIME } from './google-drive-adapter.js';
 
 const MAX_BRIDGE_PDF_BYTES = 75 * 1024 * 1024;
 const MAX_INLINE_PDF_BYTES = 10 * 1024 * 1024;
@@ -157,7 +157,7 @@ export class AppsScriptDriveAdapter implements CourseDriveSource {
     const files: DriveCourseFile[] = [];
     for (const item of response.files) {
       if (!item || typeof item.id !== 'string' || !/^[A-Za-z0-9_-]{5,200}$/.test(item.id)) continue;
-      if (item.mimeType !== GOOGLE_PDF_MIME && item.mimeType !== GOOGLE_DOC_MIME) continue;
+      if (item.mimeType !== GOOGLE_PDF_MIME && item.mimeType !== GOOGLE_DOC_MIME && item.mimeType !== WORD_DOCX_MIME) continue;
       files.push({
         id: item.id,
         name: String(item.name || 'course-material.pdf').slice(0, 500),
@@ -174,10 +174,10 @@ export class AppsScriptDriveAdapter implements CourseDriveSource {
     return files;
   }
 
-  public async downloadPdf(file: Pick<DriveCourseFile, 'id' | 'mimeType' | 'size'>): Promise<Buffer> {
+  public async downloadCourseFile(file: Pick<DriveCourseFile, 'id' | 'mimeType' | 'size'>): Promise<Buffer> {
     if (!/^[A-Za-z0-9_-]{5,200}$/.test(file.id)) throw new Error('Google Drive returned an invalid file identifier.');
-    if (file.mimeType !== GOOGLE_PDF_MIME && file.mimeType !== GOOGLE_DOC_MIME) {
-      throw new Error('Only PDF files and native Google Docs can be downloaded as course PDFs.');
+    if (file.mimeType !== GOOGLE_PDF_MIME && file.mimeType !== GOOGLE_DOC_MIME && file.mimeType !== WORD_DOCX_MIME) {
+      throw new Error('Only PDFs, DOCX files, and native Google Docs can be downloaded as course materials.');
     }
     if (file.mimeType === GOOGLE_PDF_MIME && Number(file.size) > MAX_INLINE_PDF_BYTES) {
       return this.downloadPdfInChunks(file.id, Number(file.size));
@@ -185,12 +185,13 @@ export class AppsScriptDriveAdapter implements CourseDriveSource {
 
     try {
       const response = await this.request({ action: 'download', fileId: file.id });
-      if (response.mimeType !== GOOGLE_PDF_MIME || typeof response.dataBase64 !== 'string') {
-        throw new Error('Google Apps Script did not return a PDF file.');
+      const expectedMime = file.mimeType === GOOGLE_DOC_MIME ? GOOGLE_PDF_MIME : file.mimeType;
+      if (response.mimeType !== expectedMime || typeof response.dataBase64 !== 'string') {
+        throw new Error('Google Apps Script did not return the requested course file.');
       }
-      const pdf = Buffer.from(response.dataBase64, 'base64');
-      if (file.mimeType === GOOGLE_PDF_MIME) this.validateExpectedSize(pdf, file.size);
-      return this.validatePdf(pdf);
+      const bytes = Buffer.from(response.dataBase64, 'base64');
+      if (file.mimeType !== GOOGLE_DOC_MIME) this.validateExpectedSize(bytes, file.size);
+      return file.mimeType === WORD_DOCX_MIME ? this.validateWord(bytes) : this.validatePdf(bytes);
     } catch (error) {
       // A stale/missing size field should not force a large PDF back into the
       // old single-response limit. Retry through bounded chunks when the bridge
@@ -200,6 +201,13 @@ export class AppsScriptDriveAdapter implements CourseDriveSource {
       }
       throw error;
     }
+  }
+
+  public downloadPdf(file: Pick<DriveCourseFile, 'id' | 'mimeType' | 'size'>): Promise<Buffer> {
+    if (file.mimeType !== GOOGLE_PDF_MIME && file.mimeType !== GOOGLE_DOC_MIME) {
+      throw new Error('Only PDFs and native Google Docs can be downloaded as course PDFs.');
+    }
+    return this.downloadCourseFile(file);
   }
 
   private async downloadPdfInChunks(fileId: string, expectedSize?: number): Promise<Buffer> {
@@ -261,5 +269,13 @@ export class AppsScriptDriveAdapter implements CourseDriveSource {
       throw new Error('Google Apps Script did not return a valid PDF file.');
     }
     return pdf;
+  }
+
+  private validateWord(docx: Buffer): Buffer {
+    if (docx.length === 0 || docx.length > MAX_BRIDGE_PDF_BYTES) {
+      throw new Error('Course DOCX exceeds the Apps Script bridge size limit.');
+    }
+    if (docx.length < 4 || docx.readUInt32LE(0) !== 0x04034b50) throw new Error('Google Apps Script did not return a valid DOCX file.');
+    return docx;
   }
 }

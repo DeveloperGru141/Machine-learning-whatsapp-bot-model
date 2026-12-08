@@ -38,8 +38,35 @@ function createCompressedPdf(text) {
   return Buffer.concat(parts);
 }
 
+function createDocx(text) {
+  const name = Buffer.from('word/document.xml');
+  const xml = Buffer.from(`<w:document><w:body><w:p><w:r><w:t>${text}</w:t></w:r></w:p></w:body></w:document>`);
+  const compressed = zlib.deflateRawSync(xml);
+  const local = Buffer.alloc(30);
+  local.writeUInt32LE(0x04034b50, 0);
+  local.writeUInt16LE(8, 8);
+  local.writeUInt32LE(compressed.length, 18);
+  local.writeUInt32LE(xml.length, 22);
+  local.writeUInt16LE(name.length, 26);
+  const localPart = Buffer.concat([local, name, compressed]);
+  const central = Buffer.alloc(46);
+  central.writeUInt32LE(0x02014b50, 0);
+  central.writeUInt16LE(8, 10);
+  central.writeUInt32LE(compressed.length, 20);
+  central.writeUInt32LE(xml.length, 24);
+  central.writeUInt16LE(name.length, 28);
+  const centralPart = Buffer.concat([central, name]);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(1, 8);
+  eocd.writeUInt16LE(1, 10);
+  eocd.writeUInt32LE(centralPart.length, 12);
+  eocd.writeUInt32LE(localPart.length, 16);
+  return Buffer.concat([localPart, centralPart, eocd]);
+}
+
 async function main() {
-  const [{ extractTextFromPdf, documentReaderPlugin }, { pluginRegistry }] = await Promise.all([
+  const [{ extractTextFromPdf, extractTextFromDocx, documentReaderPlugin }, { pluginRegistry }] = await Promise.all([
     import('../dist/plugins/document-reader/document-plugin.js'),
     import('../dist/plugins/registry.js'),
   ]);
@@ -50,6 +77,8 @@ async function main() {
   const extracted = await extractTextFromPdf(createCompressedPdf('Compressed PDF text extracts correctly.'));
   assert.match(extracted, /Page 1/);
   assert.match(extracted, /Compressed PDF text extracts correctly/);
+  assert.match(extractTextFromDocx(createDocx('Word course text extracted successfully.')), /Word course text extracted successfully\./,
+    'The existing DOCX extractor should read text from a valid Word OpenXML document.');
   let ocrPage = 0;
   const scannedPdfText = await extractTextFromPdf(createCompressedPdf(''), {
     ocrPageExtractor: async (_buffer, pageNumber) => {
@@ -59,8 +88,34 @@ async function main() {
   });
   assert.equal(ocrPage, 1, 'Sparse scanned pages should use the OCR fallback with the original page number.');
   assert.match(scannedPdfText, /Page 1[\s\S]*A scanned page recovered by OCR/);
+  const { EventEmitter } = require('node:events');
+  const { PassThrough } = require('node:stream');
+  let recoveryAttempts = 0;
+  let repairCalls = 0;
+  const recoverySpawn = () => {
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => undefined;
+    recoveryAttempts++;
+    process.nextTick(() => {
+      child.stderr.end(recoveryAttempts === 1 ? 'Syntax Error: missing trailer dictionary' : '');
+      if (recoveryAttempts === 1) child.stdout.end();
+      else child.stdout.end('Recovered course text after xref repair.\f');
+      setImmediate(() => child.emit('close', recoveryAttempts === 1 ? 1 : 0));
+    });
+    return child;
+  };
+  const recovered = await extractTextFromPdf(createCompressedPdf('damaged xref'), {
+    pdftotextSpawn: recoverySpawn,
+    qpdfRepair: async () => { repairCalls++; return createCompressedPdf('recovered'); },
+  });
+  assert.equal(repairCalls, 1, 'A structurally damaged PDF should trigger one bounded recovery attempt.');
+  assert.match(recovered, /Recovered course text after xref repair/);
+  assert.equal(recoveryAttempts, 2, 'Recovered PDF bytes should be passed through the normal Poppler extraction path.');
   await assert.rejects(extractTextFromPdf(Buffer.from('not a PDF')), /not a valid PDF/i);
-  console.log('✅ PDF reader extracts text, OCRs sparse pages, and rejects invalid files.');
+  console.log('✅ PDF reader extracts text, repairs recoverable structures, OCRs sparse pages, and rejects invalid files.');
 }
 
 main().catch((err) => {

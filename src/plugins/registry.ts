@@ -227,6 +227,10 @@ export class PluginRegistry {
     if (/\b(?:sync|refresh|reindex|update)\b/.test(text) && /\b(?:course pdfs?|course materials?|drive(?: index| folder)?|lecture notes?)\b/.test(text)) {
       selected.add('sync_course_materials');
     }
+    if (/\b(?:sync|refresh|reindex|update|ingest|index)\b/.test(text)
+      && /\b(?:word documents?|docx(?: files?)?|microsoft word files?)\b/.test(text)) {
+      selected.add('sync_course_word_documents');
+    }
 
     // 1. Diagnostics, Status, Executive Briefing & Bot Health
     if (
