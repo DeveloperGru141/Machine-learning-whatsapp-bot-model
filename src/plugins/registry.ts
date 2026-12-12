@@ -208,6 +208,7 @@ export class PluginRegistry {
     else if (syncStatusIntent) selected.add('course_pdf_sync_status');
     else if (shouldSearchCourseMaterials(userMessage) || (courseConversation?.shouldSearch && courseConversation.isFollowUp)) selected.add('search_course_materials');
     if (summaryIntent && courseConversation?.shouldSearch) selected.add('search_course_materials');
+    if (courseSourceRequest && hasActiveCourse) selected.add('list_course_pdfs');
     const folderAction = hasActiveCourse && /\b(?:folder|directory)\b/.test(text)
       && /\b(?:list|show|what|which|next|check|find|summari[sz]e|pdfs?|files?|notes?)\b/.test(text);
     const asksCourseList = /\b(?:list|show|what|which|available|give|pull up|drop)\b/.test(text)

@@ -5,6 +5,11 @@ import { BotTool, ExecutionContext, IPlugin, ToolResult } from '../types.js';
 import { courseMaterialService, CourseMaterialService, googleDriveCourseAdapter } from './course-material-service.js';
 import { CourseDriveSource, GOOGLE_PDF_MIME } from './google-drive-adapter.js';
 import { studyCheckInService } from './study-checkins.js';
+import { extractCourseSelection } from '../../agent/study-intent.js';
+
+function unindexedCourseGuidance(course: string): string {
+  return `No indexed course documents match "${course}". The shared Drive index currently contains Information Technology (IT) course materials only. Before starting a course-specific study session, tell the student this course is not currently in that index and ask which option they prefer: provide/upload the course material here, explicitly ask for a live web search about the course, or get a general explanation from model knowledge. Do not substitute another indexed course or start a quiz from unrelated PDFs.`;
+}
 
 function displayName(fileName: string): string {
   return path.basename(fileName).replace(/[\r\n\u0000-\u001f]/g, '').slice(0, 180) || 'course-material.pdf';
@@ -35,10 +40,10 @@ export function createCourseMaterialsPlugin(
         }
         const results = await service.search(args.query.trim(), 5);
         if (!results.length) {
-          const topicOverviewRequest = /\b(?:topics?|outline|units?|chapters?|contents?|covered|syllabus|course overview)\b/i.test(args.query);
           const courseScope = args.query.match(/\b[A-Z]{2,6}[\s_-]?\d{2,4}\b/i)?.[0]
+            || extractCourseSelection(args.query)
             || args.query.match(/\b(?:under|inside|from|in)\s+(?:the\s+)?(.{2,100}?)(?:\s+folder|[?.!,]|$)/i)?.[1]?.trim();
-          if (topicOverviewRequest && courseScope) {
+          if (courseScope) {
             const overview = await service.getCourseOverview(courseScope);
             if (overview?.excerptCount) {
               return {
@@ -50,6 +55,9 @@ export function createCourseMaterialsPlugin(
             if (overview) {
               return { success: true, message: `${overview.documentCount} course document(s) are indexed for ${courseScope}, but they have no extracted searchable text. Do not say the folder is empty or ask the student to re-upload; report that text extraction needs attention.`, data: { documentCount: overview.documentCount, excerptCount: 0 } };
             }
+          }
+          if (courseScope && !(await service.listDocuments(courseScope)).length) {
+            return { success: true, message: unindexedCourseGuidance(courseScope), data: { courseScope, indexedDocumentCount: 0, courseAvailable: false } };
           }
           return { success: true, message: 'No strong text match was found for that query. This does not prove that course materials are absent. Check list_course_pdfs for the active course before describing its index or asking anyone to upload files.', data: { results: [] } };
         }
@@ -79,7 +87,7 @@ export function createCourseMaterialsPlugin(
         return files.length
           ? { success: true, message: `${scope ? `Indexed course documents matching "${scope}"` : 'Indexed course documents'} (${files.length}):\n${files.map((file) => `- ${file.coursePath ? `${file.coursePath} / ` : ''}${file.name}`).join('\n')}`, data: { count: files.length, courseOrFolder: scope || null } }
           : { success: true, message: scope
-            ? `No indexed course documents match "${scope}". I have not verified that folder's contents.`
+            ? unindexedCourseGuidance(scope)
             : 'No course documents have been indexed yet. The Google Drive adapter may need its folder and credentials configured.', data: { count: 0, courseOrFolder: scope || null } };
       },
     },

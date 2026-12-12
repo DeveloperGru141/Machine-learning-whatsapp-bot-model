@@ -1,4 +1,4 @@
-import { shouldSearchCourseMaterials } from './study-intent.js';
+import { extractCourseSelection, shouldSearchCourseMaterials } from './study-intent.js';
 
 const COURSE_CODE = /\b[A-Z]{2,6}[\s_-]?\d{2,4}\b/i;
 const COURSE_ANCHOR = /\b(?:course\s+(?:pdfs?|materials?|notes?|folder|content|index|bundle|topics?|units?)|lecture\s+(?:pdfs?|notes?|slides?|materials?)|class\s+notes?|handouts?|syllabi|syllabus|drive\s+(?:folder|files?|materials?)|indexed\s+(?:course\s+)?(?:files?|materials?|pdfs?|bundle))\b/i;
@@ -28,6 +28,7 @@ export interface CourseConversationContext {
   routingText: string;
   /** Most recently explicit course code, folder label, or course reference. */
   activeCourse: string;
+  requestedCourse: string;
   activeCourseCode: string;
   activeFolder: string;
   hasActiveCourse: boolean;
@@ -77,10 +78,12 @@ export function buildCourseConversationContext(
   const current = cleanMessage(currentMessage);
   const recent = recentUserMessages.map(cleanMessage).filter(Boolean).slice(-8);
   const explicitCode = current.match(COURSE_CODE)?.[0] || '';
-  const activeCourseCode = explicitCode || lastMatch(recent, COURSE_CODE) || '';
+  const requestedCourse = extractCourseSelection(current);
+  const requestedCourseCode = requestedCourse.match(COURSE_CODE)?.[0] || '';
+  const activeCourseCode = explicitCode || requestedCourseCode || (requestedCourse ? '' : lastMatch(recent, COURSE_CODE) || '');
 
   let anchorIndex = -1;
-  if (!explicitCode) {
+  if (!explicitCode && !requestedCourse) {
     for (let index = recent.length - 1; index >= 0; index--) {
       if (COURSE_ANCHOR.test(recent[index]) || COURSE_CODE.test(recent[index])) {
         anchorIndex = index;
@@ -91,11 +94,11 @@ export function buildCourseConversationContext(
   const anchorStart = anchorIndex >= 0 ? Math.max(0, Math.min(anchorIndex, recent.length - 4)) : Math.max(0, recent.length - 4);
   const anchorMessages = anchorIndex >= 0 ? recent.slice(anchorStart, anchorIndex + 4) : [];
   const anchorText = anchorMessages.join(' ');
-  const scopeText = explicitCode ? current : `${anchorText} ${current}`.trim();
+  const scopeText = explicitCode || requestedCourse ? current : `${anchorText} ${current}`.trim();
   const activeFolder = scopeText.match(FOLDER_REFERENCE)?.[1]?.trim().replace(/[.!?]+$/, '') || '';
-  const activeCourse = activeCourseCode || activeFolder || (anchorMessages[0] || '');
-  const hasActiveCourse = Boolean(activeCourseCode || activeFolder || anchorMessages.length);
-  const isFollowUp = !explicitCode && hasActiveCourse && COURSE_FOLLOW_UP.test(current);
+  const activeCourse = requestedCourse || activeCourseCode || activeFolder || (anchorMessages[0] || '');
+  const hasActiveCourse = Boolean(requestedCourse || activeCourseCode || activeFolder || anchorMessages.length);
+  const isFollowUp = !explicitCode && !requestedCourse && hasActiveCourse && COURSE_FOLLOW_UP.test(current);
   const shouldSearch = shouldSearchCourseMaterials(current) || (isFollowUp && hasActiveCourse);
 
   const historyForQuery = isFollowUp ? anchorMessages.slice(-3).map((message) => {
@@ -116,6 +119,7 @@ export function buildCourseConversationContext(
     query,
     routingText,
     activeCourse,
+    requestedCourse,
     activeCourseCode,
     activeFolder,
     hasActiveCourse,

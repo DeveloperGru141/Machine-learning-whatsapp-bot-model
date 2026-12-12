@@ -59,16 +59,30 @@ export class StudyCheckInService {
     senderJid: string,
     message: string,
     now = Date.now(),
+    requestedCourse = '',
   ): Promise<boolean> {
     if (!chatJid || chatJid.endsWith('@broadcast') || !message.trim()) return false;
     const isGroup = chatJid.endsWith('@g.us');
     if (isGroup && !(await this.isGroupAllowed(chatJid))) return false;
-    const matches = await this.materials.search(message.trim(), 3);
-    const bestMatch = matches[0];
-    if (!bestMatch || bestMatch.score < 0.2) return false;
     const courseCode = message.match(/\b[A-Z]{2,6}[\s_-]?\d{2,4}\b/i)?.[0] || '';
+    const courseScope = (requestedCourse || courseCode).trim();
+    // Never schedule from a high-scoring document unless it belongs to the
+    // course the user explicitly selected.
+    if (!courseScope) return false;
+    const scopedDocuments = await this.materials.listDocuments(courseScope);
+    if (!scopedDocuments.length) {
+      // If the user switched to an unindexed course, stop the old course's
+      // reminders instead of silently continuing to drill the previous one.
+      await db.prepare('DELETE FROM course_study_engagement WHERE chat_jid = ?').run(chatJid);
+      return false;
+    }
+    const allowedFileIds = new Set(scopedDocuments.map((document) => document.fileId));
+    const matches = await this.materials.search(message.trim(), 8);
+    const bestMatch = matches.find((match) => allowedFileIds.has(match.fileId) && match.score >= 0.2)
+      || scopedDocuments[0];
+    if (!bestMatch) return false;
     const coursePath = String(bestMatch.coursePath || '');
-    const courseQuery = coursePath || courseCode || String(bestMatch.name || '').replace(/\.pdf$/i, '');
+    const courseQuery = courseScope || coursePath || String(bestMatch.name || '').replace(/\.(?:pdf|docx?)$/i, '');
 
     const nextCheckAt = now + randomizedStudyCheckInDelay(this.random);
     await db.prepare(`
@@ -85,7 +99,7 @@ export class StudyCheckInService {
         next_check_at = excluded.next_check_at,
         paused = CASE WHEN excluded.is_group = 1 THEN 0 ELSE course_study_engagement.paused END,
         updated_at = excluded.updated_at
-    `).run(chatJid, senderJid, courseQuery.slice(0, 500), bestMatch.name, coursePath || courseCode, isGroup ? 1 : 0, now, nextCheckAt, now);
+    `).run(chatJid, senderJid, courseQuery.slice(0, 500), bestMatch.name, coursePath || courseScope, isGroup ? 1 : 0, now, nextCheckAt, now);
     return true;
   }
 

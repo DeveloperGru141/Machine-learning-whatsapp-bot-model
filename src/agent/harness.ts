@@ -417,6 +417,8 @@ export class AgentHarness {
         context.chatJid,
         context.senderJid,
         courseConversation.query,
+        Date.now(),
+        courseConversation.requestedCourse || courseConversation.activeCourseCode || courseConversation.activeFolder,
       )
         .then((matched) => {
           if (matched) console.log(`[AgentHarness] Started or refreshed a course study-check-in schedule for ${context.chatJid}.`);

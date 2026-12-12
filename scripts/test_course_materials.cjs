@@ -756,6 +756,7 @@ async function main() {
   const { buildCourseConversationContext } = await import('../dist/agent/course-context.js');
   const { applyCourseScopeToToolArguments } = await import('../dist/agent/course-context.js');
   const { isExplicitWebLookupRequest, requiresCurrentWebEvidence } = await import('../dist/agent/query-intent.js');
+  const { extractCourseSelection } = await import('../dist/agent/study-intent.js');
   const initialTopicQuestion = 'We want to study UIL IFT 201 today. What topics are under the course?';
   const initialTopicContext = buildCourseConversationContext(initialTopicQuestion);
   assert.equal(initialTopicContext.shouldSearch, true, 'A course-code topic question should route to indexed course materials.');
@@ -832,6 +833,12 @@ async function main() {
   assert.equal(scopedListAlias.data.count, 1, 'The folder argument alias should retain course scope.');
   const scopedCourseNameAlias = await listTool.execute({ course_name: 'UIL IFT 201' }, ownerContext);
   assert.equal(scopedCourseNameAlias.data.count, 1, 'The course_name argument alias must list the requested course PDFs.');
+  const unindexedCourseList = await listTool.execute({ course_or_folder: 'PHY 101' }, ownerContext);
+  assert.match(unindexedCourseList.message, /Information Technology \(IT\) course materials only/i);
+  assert.match(unindexedCourseList.message, /provide\/upload.*live web search.*general explanation/i);
+  const unindexedCourseSearch = await searchTool.execute({ query: 'What topics are covered in PHY 101?' }, ownerContext);
+  assert.match(unindexedCourseSearch.message, /Information Technology \(IT\) course materials only/i,
+    'A scoped course miss should explain index limits and ask before starting another study mode.');
   const summaryTool = plugin.tools.find((tool) => tool.name === 'summarize_course_pdf');
   const summaryResult = await summaryTool.execute({ file_name: fileA.name }, ownerContext);
   assert.equal(summaryResult.success, true);
@@ -908,6 +915,8 @@ async function main() {
     'A named course code is a sufficiently explicit Drive scope.');
   assert.equal(shouldSearchCourseMaterials('Give me the indexed course bundle'), true,
     'A request for the indexed course bundle is an explicit Drive request.');
+  assert.equal(extractCourseSelection('I want to study Physics 101 today'), 'Physics 101',
+    'The selected course should be extracted without conversational time words.');
   assert.equal(isStudyBuddyRequest('Explain recursion'), true,
     'General study intent remains available for conversational study features without triggering Drive search.');
   assert.equal(shouldSearchCourseMaterials('Explain why Bitcoin is volatile'), false,
@@ -917,6 +926,15 @@ async function main() {
   assert.equal(generalAcademicContext.hasActiveCourse, false, 'A generic academic topic must not invent an active Drive course.');
   const courseFollowUpContext = buildCourseConversationContext('Summarize from its page one', ['We are studying IFT 201 from the indexed course PDFs.']);
   assert.equal(courseFollowUpContext.shouldSearch, true, 'A clear follow-up should retain the explicitly identified course source.');
+  const changedCourseContext = buildCourseConversationContext('I want to study Economics 201', ['We were studying IFT 201 from the indexed course PDFs.']);
+  assert.equal(changedCourseContext.requestedCourse, 'Economics 201');
+  assert.equal(changedCourseContext.activeCourseCode, '', 'A non-IT course name must not be mislabeled as an IT course code.');
+  assert.equal(changedCourseContext.activeCourse, 'Economics 201');
+  assert.equal(changedCourseContext.shouldSearch, true, 'A newly selected course must replace the previous course context.');
+  const changedCourseTools = (await pluginRegistry.getRelevantToolDefinitions('I want to study Economics 201', false, ownerContext.chatJid, changedCourseContext))
+    .map((tool) => tool.function.name);
+  assert(changedCourseTools.includes('search_course_materials') && changedCourseTools.includes('list_course_pdfs'),
+    'A newly selected course must be checked explicitly against the indexed course inventory.');
 
   const voiceWithoutRecognition = planVoiceNoteReply('');
   assert.equal(voiceWithoutRecognition.needsTypedQuestion, true);

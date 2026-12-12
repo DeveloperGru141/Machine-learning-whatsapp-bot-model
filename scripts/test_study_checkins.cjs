@@ -43,7 +43,14 @@ async function main() {
   const now = Date.now();
   const chatJid = `study-checkin-${now}@s.whatsapp.net`;
   const fakeMaterials = {
-    search: async () => [{ score: 0.84, name: 'CSC 201 Algorithms.pdf' }],
+    listDocuments: async (scope) => scope.includes('ENT 211')
+      ? [{ fileId: 'ent-file', name: 'ENT 211 Entrepreneurship.pdf', coursePath: 'ENT 211' }]
+      : scope.includes('CSC 201')
+        ? [{ fileId: 'csc-file', name: 'CSC 201 Algorithms.pdf', coursePath: 'CSC 201' }]
+        : [],
+    search: async (query) => query.includes('ENT 211')
+      ? [{ fileId: 'ent-file', score: 0.84, name: 'ENT 211 Entrepreneurship.pdf', coursePath: 'ENT 211' }]
+      : [{ fileId: 'csc-file', score: 0.84, name: 'CSC 201 Algorithms.pdf', coursePath: 'CSC 201' }],
   };
   const service = new StudyCheckInService(fakeMaterials, () => 0.5);
   assert.equal(await service.recordCourseInteraction(`${now}@g.us`, 'student@s.whatsapp.net', 'Explain binary search', now), false,
@@ -55,8 +62,8 @@ async function main() {
   assert.equal(await antiBanEngine.canSendOutbound({
     chatJid: `${now}@g.us`, isGroup: true, isReplyToInbound: false, isGroupMention: false, isProactiveCheckIn: true,
   }, true).then((result) => result.allowed), true, 'An owner-approved group can pass the proactive-send gate.');
-  assert.equal(await service.recordCourseInteraction(`${now}@g.us`, 'student@s.whatsapp.net', 'Explain binary search', now), true,
-    'An approved group can schedule only after a course discussion matches indexed material.');
+  assert.equal(await service.recordCourseInteraction(`${now}@g.us`, 'student@s.whatsapp.net', 'Explain binary search in CSC 201', now, 'CSC 201'), true,
+    'An approved group can schedule only after an explicitly selected course matches indexed material.');
   assert.equal(Number((await db.prepare('SELECT is_group FROM course_study_engagement WHERE chat_jid = ?').get(`${now}@g.us`)).is_group), 1);
   await service.disableGroup(`${now}@g.us`, now);
   assert.equal(await service.isGroupAllowed(`${now}@g.us`), false);
@@ -74,6 +81,17 @@ async function main() {
   record = await db.prepare('SELECT * FROM course_study_engagement WHERE chat_jid = ?').get(chatJid);
   assert.equal(Number(record.paused), 0);
   assert.equal(await service.pause(chatJid), true);
+
+  assert.equal(await service.recordCourseInteraction(chatJid, chatJid, 'I want to study ENT 211 now', now + 1_000, 'ENT 211'), true,
+    'A newly selected course must replace the prior course reminder scope.');
+  record = await db.prepare('SELECT * FROM course_study_engagement WHERE chat_jid = ?').get(chatJid);
+  assert.equal(record.course_query, 'ENT 211');
+  assert.equal(record.course_path, 'ENT 211');
+  assert.equal(record.file_name, 'ENT 211 Entrepreneurship.pdf');
+  assert.equal(await service.recordCourseInteraction(chatJid, chatJid, 'I want to study PHY 101', now + 2_000, 'PHY 101'), false,
+    'An unindexed selected course must not create reminders from a different indexed document.');
+  assert.equal(await db.prepare('SELECT 1 FROM course_study_engagement WHERE chat_jid = ?').get(chatJid), undefined,
+    'Switching to an unindexed course must stop reminders for the previous indexed course.');
 
   const dailyChat = `study-daily-${now}@s.whatsapp.net`;
   await service.recordCourseInteraction(dailyChat, dailyChat, 'Explain binary search in CSC 201', now);
