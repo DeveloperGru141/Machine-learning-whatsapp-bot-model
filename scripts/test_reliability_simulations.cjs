@@ -151,6 +151,37 @@ async function testHarnessContinuations() {
     assert.match(replies.pop(), /indexed course PDFs/i);
 
     calls.length = 0;
+    const currentNewsQuestion = 'Can you tell me the latest news in technology?';
+    contextManager.buildManagedContext = async () => ({
+      messages: [
+        { role: 'system', content: 'Use live search for current information.' },
+        { role: 'user', content: `Ademola: ${currentNewsQuestion}` },
+      ],
+      tokenBudgetUsed: 100,
+    });
+    pluginRegistry.getRelevantToolDefinitions = async (routingMessage) =>
+      String(routingMessage).includes('current latest') ? [webSearchTool] : [];
+    const liveSearchResponses = [
+      response(null, 'tool_calls', [{ id: 'call-web-search', type: 'function', function: { name: 'web_search', arguments: '{"query":"latest news in technology"}' } }]),
+      response('Here is the verified current technology update.'),
+    ];
+    pluginRegistry.executeTool = async (name) => {
+      assert.equal(name, 'web_search', 'The current-information request should execute the live search tool.');
+      return { success: true, message: 'Fresh result summary', evidence: { kind: 'live', fetchedAt: Date.now(), sources: ['https://news.example.com/latest'] } };
+    };
+    llmClient.chatCompletion = async (params) => {
+      calls.push(params);
+      const next = liveSearchResponses.shift();
+      assert(next, 'Live web search should call the model for the search and synthesis only.');
+      return next;
+    };
+    await harness.handleMessage(currentNewsQuestion, context);
+    assert.deepEqual((calls[0]?.tools || []).map((tool) => tool.function.name), ['web_search'],
+      'The harness must expose web_search to the model for an explicit current-news question.');
+    assert.equal(calls[0]?.tool_choice, 'required', 'The harness should require the current lookup for live facts.');
+    assert.match(replies.pop(), /verified current technology update/i);
+
+    calls.length = 0;
     pluginRegistry.getRelevantToolDefinitions = async () => [{ function: { name: 'simulated_tool', parameters: { type: 'object', properties: {} } } }];
     const toolResponses = [
       response(null, 'tool_calls', [{ id: 'call-1', type: 'function', function: { name: 'simulated_tool', arguments: '{}' } }]),

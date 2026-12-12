@@ -185,7 +185,7 @@ export class PluginRegistry {
 
     // Use dedicated course actions for simple summaries, drills, and Drive sync status.
     const summaryIntent = /\b(?:summari[sz]e|summary|simple terms|plain language|break down)\b/.test(text)
-      && (/\b(?:course|lecture|notes?|handout|material|departmental|[a-z]{2,6}\s?\d{2,4})\b/.test(routingText) || hasActiveCourse);
+      && (courseSourceRequest || hasActiveCourse);
     const drillIntent = /\b(?:quiz me|test me|drill me|practice question|exam question|revision question|random(?:ly)? (?:quiz|test|drill)|ask me a question|next question|another practice question)\b/.test(text);
     const pauseStudyCheckInsIntent = /\b(?:pause|stop|disable|turn off|switch off|no more)\b/.test(text)
       && /\b(?:automatic|auto|surprise)?\s*(?:study check[- ]?ins?|study reminders?|study quizzes|surprise quizzes|automatic quizzes)\b/.test(text);
@@ -203,15 +203,15 @@ export class PluginRegistry {
       if (isGroup !== false) selected.add(allowGroupStudyCheckInsIntent ? 'allow_group_study_checkins' : 'disable_group_study_checkins');
     } else if (pauseStudyCheckInsIntent) selected.add('pause_study_checkins');
     else if (resumeStudyCheckInsIntent) selected.add('resume_study_checkins');
-    else if (drillIntent) selected.add('start_course_drill');
+    else if (drillIntent && (courseSourceRequest || hasActiveCourse)) selected.add('start_course_drill');
     else if (summaryIntent) selected.add('summarize_course_pdf');
     else if (syncStatusIntent) selected.add('course_pdf_sync_status');
     else if (shouldSearchCourseMaterials(userMessage) || (courseConversation?.shouldSearch && courseConversation.isFollowUp)) selected.add('search_course_materials');
     if (summaryIntent && courseConversation?.shouldSearch) selected.add('search_course_materials');
     const folderAction = hasActiveCourse && /\b(?:folder|directory)\b/.test(text)
       && /\b(?:list|show|what|which|next|check|find|summari[sz]e|pdfs?|files?|notes?)\b/.test(text);
-    const asksCourseList = /\b(?:list|show|what|which|available)\b/.test(text)
-      && /\b(?:course pdfs?|course materials?|lecture notes?|handouts?|folder)\b/.test(routingText);
+    const asksCourseList = /\b(?:list|show|what|which|available|give|pull up|drop)\b/.test(text)
+      && /\b(?:course pdfs?|course materials?|lecture notes?|handouts?|folder|indexed course bundle)\b/.test(routingText);
     const asksScopedFileList = hasActiveCourse
       && /\b(?:list|show|pull(?:\s+up)?|find|check|what|which)\b/.test(text)
       && /\b(?:pdfs?|files?|documents?|notes?|handouts?)\b/.test(text);

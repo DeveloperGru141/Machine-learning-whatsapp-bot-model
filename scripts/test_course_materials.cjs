@@ -738,6 +738,10 @@ async function main() {
   await pluginRegistry.registerPlugin(plugin);
   const namesFor = async (text) => (await pluginRegistry.getRelevantToolDefinitions(text, false)).map((tool) => tool.function.name);
   assert((await namesFor('Explain binary search in my CSC course notes')).includes('search_course_materials'));
+  assert(!(await namesFor('Explain binary search')).includes('search_course_materials'),
+    'A general academic question must not assume a matching course exists in Drive.');
+  assert(!(await namesFor('Quiz me on photosynthesis')).includes('start_course_drill'),
+    'A general subject quiz must not be grounded in an unrelated indexed course.');
   assert((await namesFor('Send me the CSC 301 Algorithms PDF')).includes('send_course_pdf'));
   assert((await namesFor('Which course PDFs are available?')).includes('list_course_pdfs'));
   assert((await namesFor('Sync the course materials from Drive')).includes('sync_course_materials'));
@@ -766,6 +770,9 @@ async function main() {
   const pdfListFollowUpTools = await pluginRegistry.getRelevantToolDefinitions('List the PDFs under it', false, ownerContext.chatJid, pdfListFollowUp);
   assert(pdfListFollowUpTools.some((tool) => tool.function.name === 'list_course_pdfs'),
     'A follow-up asking to list PDFs must expose the course inventory tool.');
+  const courseBundleTools = await pluginRegistry.getRelevantToolDefinitions('Give me the indexed course bundle', false, ownerContext.chatJid, topicFollowUp);
+  assert(courseBundleTools.some((tool) => tool.function.name === 'list_course_pdfs'),
+    'An indexed-course-bundle request must expose the inventory tool.');
   const scopedSearchArgs = applyCourseScopeToToolArguments('search_course_materials', { query: 'What topics are under the course?' }, topicFollowUp);
   assert.match(scopedSearchArgs.query, /IFT 201/i, 'Search calls must retain the active course when the model omits it.');
   const scopedListArgs = applyCourseScopeToToolArguments('list_course_pdfs', {}, topicFollowUp);
@@ -891,9 +898,25 @@ async function main() {
   assert.equal(isStudyBuddyRequest('Explain binary search'), true);
   assert.equal(isStudyBuddyRequest('What does CSC301 cover?'), true);
   assert.equal(isStudyBuddyRequest('What is the current Bitcoin price?'), false);
-  assert.equal(shouldSearchCourseMaterials('Explain recursion for my assignment'), true);
+  assert.equal(shouldSearchCourseMaterials('Explain recursion for my assignment'), false,
+    'An assignment mention alone must not search the shared Drive index.');
+  assert.equal(shouldSearchCourseMaterials('Explain recursion'), false,
+    'A general academic explanation should be answered from model knowledge, not assumed to belong to a Drive course.');
+  assert.equal(shouldSearchCourseMaterials('Explain recursion from my lecture notes'), true,
+    'A clear request to use lecture notes should search Drive.');
+  assert.equal(shouldSearchCourseMaterials('What does CSC 301 cover?'), true,
+    'A named course code is a sufficiently explicit Drive scope.');
+  assert.equal(shouldSearchCourseMaterials('Give me the indexed course bundle'), true,
+    'A request for the indexed course bundle is an explicit Drive request.');
+  assert.equal(isStudyBuddyRequest('Explain recursion'), true,
+    'General study intent remains available for conversational study features without triggering Drive search.');
   assert.equal(shouldSearchCourseMaterials('Explain why Bitcoin is volatile'), false,
     'Unrelated explanations must not trigger private course-PDF search.');
+  const generalAcademicContext = buildCourseConversationContext('Explain binary search');
+  assert.equal(generalAcademicContext.shouldSearch, false, 'A general academic topic with no course source must not activate course retrieval.');
+  assert.equal(generalAcademicContext.hasActiveCourse, false, 'A generic academic topic must not invent an active Drive course.');
+  const courseFollowUpContext = buildCourseConversationContext('Summarize from its page one', ['We are studying IFT 201 from the indexed course PDFs.']);
+  assert.equal(courseFollowUpContext.shouldSearch, true, 'A clear follow-up should retain the explicitly identified course source.');
 
   const voiceWithoutRecognition = planVoiceNoteReply('');
   assert.equal(voiceWithoutRecognition.needsTypedQuestion, true);

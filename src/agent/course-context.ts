@@ -1,8 +1,8 @@
-import { isStudyBuddyRequest } from './study-intent.js';
+import { shouldSearchCourseMaterials } from './study-intent.js';
 
 const COURSE_CODE = /\b[A-Z]{2,6}[\s_-]?\d{2,4}\b/i;
-const COURSE_ANCHOR = /\b(?:course|coursework|lecture|department(?:al)?|class notes?|handout|syllabus|semester|mid[- ]?sem|exam|quiz|assignment|homework|lab report|course pdf|course materials?|study group|revision|pdf|folder)\b/i;
-const COURSE_FOLLOW_UP = /\b(?:it|its|this|that|these|those|them|they|same|next|another|more|continue|elaborate|page one|first page|from page|in that folder|the folder|the pdf|the notes|what about|and then|summari[sz]e|list|show|find|check|send|share|topics?|outline|units?|chapters?|contents?|covered|syllabus)\b/i;
+const COURSE_ANCHOR = /\b(?:course\s+(?:pdfs?|materials?|notes?|folder|content|index|bundle|topics?|units?)|lecture\s+(?:pdfs?|notes?|slides?|materials?)|class\s+notes?|handouts?|syllabi|syllabus|drive\s+(?:folder|files?|materials?)|indexed\s+(?:course\s+)?(?:files?|materials?|pdfs?|bundle))\b/i;
+const COURSE_FOLLOW_UP = /\b(?:it|its|this|that|these|those|them|they|same|next|another|more|continue|elaborate|page one|first page|from page|in that folder|the folder|the pdf|the notes|what about|and then|summari[sz]e|list|show|find|check|send|share|topics?|outline|units?|chapters?|contents?|covered|syllabus|bundle)\b/i;
 const FOLDER_REFERENCE = /\b(?:under|inside|in|from)\s+(?:the\s+)?(.{2,100}?)\s+folder\b/i;
 
 function cleanMessage(value: string): string {
@@ -96,7 +96,7 @@ export function buildCourseConversationContext(
   const activeCourse = activeCourseCode || activeFolder || (anchorMessages[0] || '');
   const hasActiveCourse = Boolean(activeCourseCode || activeFolder || anchorMessages.length);
   const isFollowUp = !explicitCode && hasActiveCourse && COURSE_FOLLOW_UP.test(current);
-  const shouldSearch = isStudyBuddyRequest(current) || (isFollowUp && hasActiveCourse);
+  const shouldSearch = shouldSearchCourseMaterials(current) || (isFollowUp && hasActiveCourse);
 
   const historyForQuery = isFollowUp ? anchorMessages.slice(-3).map((message) => {
     if (!activeCourseCode) return message;

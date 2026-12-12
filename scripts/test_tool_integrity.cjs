@@ -155,6 +155,7 @@ async function main() {
   assert.equal(requiresCurrentWebEvidence('That match today was a good one.'), false, 'A conversational comment about a live topic must not trigger web search.');
   assert.equal(requiresCurrentWebEvidence('Who won the match today?'), true, 'A current sports result question needs live evidence.');
   assert.equal(requiresCurrentWebEvidence('What is the weather in Lagos right now?'), true, 'A current weather question needs live evidence.');
+  assert.equal(requiresCurrentWebEvidence('Can you tell me the latest news in technology?'), true, 'A polite current-news request needs live evidence.');
   assert.equal(requiresCurrentWebEvidence('Search the web for the official documentation.'), true, 'An explicit online lookup should use web search.');
   assert.equal(requiresCurrentWebEvidence('Do not perform a live web search for everything.'), false, 'A correction against broad searching must not trigger a web lookup.');
   assert.equal(isExplicitWebLookupRequest('Stop performing a live web search for everything.'), false, 'A request to stop web searches must not count as an explicit search request.');
@@ -177,6 +178,7 @@ async function main() {
   assert(!(await namesFor('Me wey never chop today.')).includes('web_search'), 'A time reference in casual chat must not expose live web search.');
   assert(!(await namesFor('That match today was a good one.')).includes('web_search'), 'A casual comment about a match must not expose live web search.');
   assert((await namesFor('Who won the match today?')).includes('web_search'), 'A live result question must expose live web search.');
+  assert((await namesFor('Can you tell me the latest news in technology?')).includes('web_search'), 'A current-news question must expose live web search to the model.');
   assert((await namesFor('yes')).includes('send_message_to_contact') === false, 'Bare yes must not expose direct message dispatch without a pending send confirmation.');
   await chatLogger.logOutboundMessage(chatJid, 'Would you like me to send the message to Alex now?');
   assert(!(await namesFor('yes')).includes('send_message_to_contact'), 'A generic yes must never infer contact dispatch from earlier chat history.');

@@ -444,6 +444,9 @@ export class AgentHarness {
       : needsCurrentEvidence
       ? routedTools.filter((tool: any) => tool?.function?.name === 'web_search')
       : routedTools;
+    console.log(
+      `[AgentHarness] Intent routing: course_materials=${courseSourceRequest}, web_search=${needsCurrentEvidence}, explicit_web_lookup=${explicitWebLookup}, exposed_tools=${tools.map((tool: any) => tool?.function?.name).filter(Boolean).join(',') || 'none'}`
+    );
     const allowedToolNames = new Set(
       tools
         .map((tool: any) => tool?.function?.name)
