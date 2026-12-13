@@ -8,12 +8,12 @@ export interface LiveEvidence {
 }
 
 const CURRENT_MARKERS =
-  /\b(?:today|yesterday|tonight|last night|right now|currently|latest|most recent|this season|season to date|so far this season|current season|as of now|this year|this week|this month|live score|live scores|up to date|at present|nowadays|this quarter|this fiscal year|recently|breaking|exchange rate|stock quote|crypto price|weather|forecast)\b|\b(?:current|latest|real[- ]time)\s+(?:price|prices|score|scores|match result|game result|lineup|starting eleven|standings|table position|transfer fee|exchange rate|stock quote|crypto price)\b|\b(?:hoy|ayer|actualmente|actual|últim[oa]s?|esta temporada|este año|ahora mismo|últim[oa]s? datos|en vivo|aujourd'hui|actuellement|dernier(?:e|s|es)?|cette saison|cette année|maintenant|heute|aktuell|neueste|diese saison|dieses jahr|oggi|attualmente|último|atualmente|esta época|agora|сейчас|последн(?:ий|яя|ее)|текущ(?:ий|ая|ее))\b/i;
+  /\b(?:today|yesterday|tonight|last night|right now|currently|current|latest|most recent|this season|season to date|so far this season|current season|as of now|this year|this week|this month|live score|live scores|up to date|at present|nowadays|this quarter|this fiscal year|recently|breaking|exchange rate|stock quote|crypto price|weather|forecast)\b|\b(?:current|latest|real[- ]time)\s+(?:price|prices|score|scores|match result|game result|lineup|starting eleven|standings|table position|transfer fee|exchange rate|stock quote|crypto price|benchmark|leaderboard|model release|release)\b|\b(?:hoy|ayer|actualmente|actual|últim[oa]s?|esta temporada|este año|ahora mismo|últim[oa]s? datos|en vivo|aujourd'hui|actuellement|dernier(?:e|s|es)?|cette saison|cette année|maintenant|heute|aktuell|neueste|diese saison|dieses jahr|oggi|attualmente|último|atualmente|esta época|agora|сейчас|последн(?:ий|яя|ее)|текущ(?:ий|ая|ее))\b/i;
 
 const CURRENT_VOLATILE_TOPIC =
-  /\b(?:news|update|updates|developments?|announcements?|release|releases|version|versions|model|models|technology|tech|research|papers?|weather|temperature|forecast|score|scores|result|results|match|game|goals?|points?|standings|lineup|starting eleven|transfer|election|president|prime minister|ceo|head coach|manager|exchange rate|stock|share price|market cap|bitcoin|btc|ethereum|eth|solana|crypto|price|population|revenue|profit|cases|deaths|followers|subscribers|views|votes|schedule|fixtures)\b/i;
+  /\b(?:news|update|updates|developments?|announcements?|release|releases|version|versions|model|models|benchmark|benchmarks|leaderboard|technology|tech|research|papers?|weather|temperature|forecast|score|scores|result|results|match|game|goals?|points?|standings|lineup|starting eleven|transfer|election|president|prime minister|ceo|head coach|manager|exchange rate|stock|share price|market cap|bitcoin|btc|ethereum|eth|solana|crypto|price|population|revenue|profit|cases|deaths|followers|subscribers|views|votes|schedule|fixtures)\b/i;
 const CURRENT_INFORMATION_REQUEST =
-  /^(?:(?:hey|boss|please|omo)\b[,:]?\s*)?(?:(?:can|could|would)\s+you\s+)?(?:do you know|what|who|where|when|which|how|is|are|did|does|has|have|tell me|show me|check|find|get me|give me|look up|any|latest|most recent|current|up to date|breaking)\b/i;
+  /^(?:(?:hey|boss|please|omo)\b[,:]?\s*)?(?:(?:can|could|would)\s+you\s+)?(?:do you know|compare|what|who|where|when|which|how|is|are|did|does|has|have|tell me|show me|check|find|get me|give me|look up|any|latest|most recent|current|up to date|breaking)\b/i;
 
 const CURRENT_QUANTITY =
   /\b(?:how many|number of|total|current stats?|latest stats?)\b.{0,80}\b(?:goals?|points?|wins?|losses?|assists?|appearances?|scores?|matches|games|titles|records|followers|subscribers|employees|posts|views|votes|cases|deaths|population|revenue|profit|price|value)\b|\b(?:goals?|points?|assists?|appearances?)\s+(?:has|have|did)\s+[\w'-]+\s+(?:score|scored|make|made)\b|\b(?:how much is|price of|value of)\b.{0,60}\b(?:bitcoin|btc|ethereum|eth|solana|sol|stock|share|dollar|euro|naira|gold|oil)\b/i;
@@ -41,9 +41,9 @@ export function isDirectContactSendRequest(text: string): boolean {
   const explicitlyNamesContactSend = /\bcontact[ _-]*send\b/i.test(input);
   const hasPhoneNumber = /\+?\d[\d\s-]{7,}\d/.test(input);
   const namedRecipientCue =
-    /\bto\s+(?:him|her|them|someone|my friend|my boss|[\p{L}][\p{L}'’-]{1,})\b/iu.test(input) ||
-    /\b(?:message|msg|text|dm|ping)\s+(?!me\b|us\b|what\b|why\b|how\b)([\p{L}][\p{L}'’-]{1,})/iu.test(input) ||
-    /\b(?:send|message|msg|text|dm|tell|ping|notify|forward)\s+(?:(?:a|the)\s+)?(?:(?:message|text|dm)\s+)?(?!me\b|us\b|what\b|why\b|how\b)([\p{L}][\p{L}'’-]{1,})\s*(?:(?:a|the)\s+)?(?:message|text|dm|saying|that|this|to|:)/iu.test(input);
+    /\bto\s+(?!(?:me|us|it|this|that|these|those)\b)(?:him|her|them|someone|my friend|my boss|[\p{L}][\p{L}'’-]{1,})\b/iu.test(input) ||
+    /\b(?:message|msg|text|dm|ping)\s+(?!me\b|us\b|it\b|this\b|that\b|these\b|those\b|what\b|why\b|how\b)([\p{L}][\p{L}'’-]{1,})/iu.test(input) ||
+    /\b(?:send|message|msg|text|dm|tell|ping|notify|forward)\s+(?:(?:a|the)\s+)?(?:(?:message|text|dm)\s+)?(?!me\b|us\b|it\b|this\b|that\b|these\b|those\b|what\b|why\b|how\b)([\p{L}][\p{L}'’-]{1,})\s*(?:(?:a|the)\s+)?(?:message|text|dm|saying|that|this|to|:)/iu.test(input);
 
   return explicitlyNamesContactSend || (SEND_DISPATCH_VERB.test(input) && (hasPhoneNumber || namedRecipientCue));
 }

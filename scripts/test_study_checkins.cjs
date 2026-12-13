@@ -162,7 +162,11 @@ async function main() {
       return { key: { id: `study-checkin-${sentMessages.length}` } };
     },
   };
-  llmClient.chatCompletion = async () => ({ choices: [{ message: { content: 'Why does binary search halve its remaining search interval each step?' } }] });
+  let generatedQuestionCalls = 0;
+  llmClient.chatCompletion = async () => {
+    generatedQuestionCalls += 1;
+    return { choices: [{ message: { content: 'Why does binary search halve its remaining search interval each step?' } }] };
+  };
   Math.random = () => 0;
   engagementPlugin.setSocket(mockSocket);
   try {
@@ -170,16 +174,20 @@ async function main() {
     assert.equal(delivered.executed, true, 'The study scheduler should send one due DM check-in.');
     assert.equal(sentMessages.length, 1);
     assert.equal(sentMessages[0].jid, deliveryChat);
-    assert.match(sentMessages[0].payload.text, /Why does binary search halve/i);
-    assert.match(sentMessages[0].payload.text, /\*CSC 201 Algorithms\.pdf\*, p\. 4/);
+    assert.match(sentMessages[0].payload.text, /CSC 201/);
+    assert.doesNotMatch(sentMessages[0].payload.text, /surprise revision|Source:/i,
+      'A scheduled study check-in must not generate or send an unsolicited drill question.');
+    assert.equal(generatedQuestionCalls, 0, 'Scheduled check-ins must not call the LLM to generate a drill.');
     const pending = await courseMaterialService.getPendingStudyDrill(deliveryChat);
-    assert.equal(pending.fileName, 'CSC 201 Algorithms.pdf', 'The exact PDF excerpt must be saved for grading the reply.');
-    assert.match(pending.sourceText, /sorted interval/i);
+    assert.equal(pending, null, 'Scheduled check-ins must not create a pending drill.');
     assert.equal(Number((await db.prepare('SELECT COUNT(*) AS count FROM course_study_checkin_history WHERE chat_jid = ?').get(deliveryChat)).count), 1);
     await db.prepare('UPDATE course_study_engagement SET next_check_at = ? WHERE chat_jid = ?').run(Date.now() - 1_000, deliveryChat);
-    const awaitingAnswer = await engagementPlugin.runStudyCheckInCycle();
-    assert.equal(awaitingAnswer.executed, false, 'The scheduler must not send another quiz while this one is unanswered.');
-    assert.equal(sentMessages.length, 1);
+    const nextCheckup = await engagementPlugin.runStudyCheckInCycle();
+    assert.equal(nextCheckup.executed, true, 'A later scheduled check-in may send another reminder.');
+    assert.equal(sentMessages.length, 2);
+    assert.doesNotMatch(sentMessages[1].payload.text, /surprise revision|Source:/i);
+    assert.equal(generatedQuestionCalls, 0, 'No scheduled reminder may generate a drill, even across repeated scheduler cycles.');
+    assert.equal(await courseMaterialService.getPendingStudyDrill(deliveryChat), null);
   } finally {
     engagementPlugin.setSocket(null);
     llmClient.chatCompletion = originalChatCompletion;

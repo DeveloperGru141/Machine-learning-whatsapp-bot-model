@@ -46,7 +46,7 @@ function contentHash(content: string): string {
   return createHash('sha256').update(content.normalize('NFKC').replace(/\s+/g, ' ').trim().toLocaleLowerCase()).digest('hex');
 }
 
-/** Durable per-DM scheduling for grounded study nudges and surprise drills. */
+/** Durable per-chat scheduling for course-specific study reminders. */
 export class StudyCheckInService {
   constructor(
     private readonly materials: CourseMaterialService = courseMaterialService,

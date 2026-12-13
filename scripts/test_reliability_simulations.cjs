@@ -151,10 +151,10 @@ async function testHarnessContinuations() {
     assert.match(replies.pop(), /indexed course PDFs/i);
 
     calls.length = 0;
-    const currentNewsQuestion = 'Can you tell me the latest news in technology?';
+    const currentNewsQuestion = 'Compare the latest AI model benchmark results.';
     contextManager.buildManagedContext = async () => ({
       messages: [
-        { role: 'system', content: 'Use live search for current information.' },
+        { role: 'system', content: 'Use live search for current AI benchmark results.' },
         { role: 'user', content: `Ademola: ${currentNewsQuestion}` },
       ],
       tokenBudgetUsed: 100,
@@ -162,8 +162,8 @@ async function testHarnessContinuations() {
     pluginRegistry.getRelevantToolDefinitions = async (routingMessage) =>
       String(routingMessage).includes('current latest') ? [webSearchTool] : [];
     const liveSearchResponses = [
-      response(null, 'tool_calls', [{ id: 'call-web-search', type: 'function', function: { name: 'web_search', arguments: '{"query":"latest news in technology"}' } }]),
-      response('Here is the verified current technology update.'),
+      response(null, 'tool_calls', [{ id: 'call-web-search', type: 'function', function: { name: 'web_search', arguments: '{"query":"latest AI model benchmark results"}' } }]),
+      response('Here are the verified current AI model benchmark results.'),
     ];
     pluginRegistry.executeTool = async (name) => {
       assert.equal(name, 'web_search', 'The current-information request should execute the live search tool.');
@@ -179,7 +179,7 @@ async function testHarnessContinuations() {
     assert.deepEqual((calls[0]?.tools || []).map((tool) => tool.function.name), ['web_search'],
       'The harness must expose web_search to the model for an explicit current-news question.');
     assert.equal(calls[0]?.tool_choice, 'required', 'The harness should require the current lookup for live facts.');
-    assert.match(replies.pop(), /verified current technology update/i);
+    assert.match(replies.pop(), /verified current AI model benchmark results/i);
 
     calls.length = 0;
     pluginRegistry.getRelevantToolDefinitions = async () => [{ function: { name: 'simulated_tool', parameters: { type: 'object', properties: {} } } }];

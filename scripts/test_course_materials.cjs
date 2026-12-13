@@ -771,6 +771,17 @@ async function main() {
   const pdfListFollowUpTools = await pluginRegistry.getRelevantToolDefinitions('List the PDFs under it', false, ownerContext.chatJid, pdfListFollowUp);
   assert(pdfListFollowUpTools.some((tool) => tool.function.name === 'list_course_pdfs'),
     'A follow-up asking to list PDFs must expose the course inventory tool.');
+  const indexedPdfFollowUp = buildCourseConversationContext('The one you have in your index', ['Send me IFT 211 PDF']);
+  assert.equal(indexedPdfFollowUp.shouldSearch, true, 'An indexed-file clarification must retain the explicit course context.');
+  assert.equal(indexedPdfFollowUp.activeCourseCode, 'IFT 211');
+  const indexedPdfFollowUpTools = await pluginRegistry.getRelevantToolDefinitions(
+    'The one you have in your index', false, ownerContext.chatJid, indexedPdfFollowUp,
+  );
+  assert(indexedPdfFollowUpTools.some((tool) => tool.function.name === 'send_course_pdf'),
+    'An index clarification after a PDF-send request must expose the original send action.');
+  assert(!indexedPdfFollowUpTools.some((tool) => tool.function.name === 'send_message_to_contact'));
+  const scopedSendArgs = applyCourseScopeToToolArguments('send_course_pdf', { file_name: 'PDF' }, indexedPdfFollowUp);
+  assert.match(scopedSendArgs.file_name, /IFT 211/i, 'PDF send lookup must inherit the active course scope.');
   const courseBundleTools = await pluginRegistry.getRelevantToolDefinitions('Give me the indexed course bundle', false, ownerContext.chatJid, topicFollowUp);
   assert(courseBundleTools.some((tool) => tool.function.name === 'list_course_pdfs'),
     'An indexed-course-bundle request must expose the inventory tool.');

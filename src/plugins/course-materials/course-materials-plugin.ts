@@ -186,19 +186,19 @@ export function createCourseMaterialsPlugin(
     },
     {
       name: 'allow_group_study_checkins',
-      description: 'Owner-only permission to post automatic course quizzes and study reminders in the current WhatsApp group. The group must be specifically approved first.',
+      description: 'Owner-only permission to post automatic study check-in reminders in the current WhatsApp group. The group must be specifically approved first.',
       parameters: { type: 'object', properties: {} },
       execute: async (_args: unknown, ctx: ExecutionContext): Promise<ToolResult> => {
         if (!ctx.isGroup || !ctx.chatJid.endsWith('@g.us')) return { success: false, message: 'Run this permission action inside the WhatsApp group you want to approve.' };
         const isOwner = userProfileManager.isOwner(ctx.senderJid, ctx.senderName) || await userProfileManager.isConfiguredOwnerAlias(ctx.senderJid);
         if (!isOwner) return { success: false, message: 'Only the bot owner can approve automatic study posts in a group.' };
         await studyCheckInService.allowGroup(ctx.chatJid, ctx.senderJid);
-        return { success: true, message: 'This group is approved for automatic study quizzes and reminders. They will start after a course discussion matches an indexed course document. Only approved groups can receive these automatic posts.' };
+        return { success: true, message: 'This group is approved for automatic study reminders. They will start after a course discussion matches an indexed course document. Only approved groups can receive these automatic posts; drills still require an explicit request.' };
       },
     },
     {
       name: 'disable_group_study_checkins',
-      description: 'Owner-only action to revoke permission and stop automatic course quizzes and study reminders in the current WhatsApp group.',
+      description: 'Owner-only action to revoke permission and stop automatic study reminders in the current WhatsApp group.',
       parameters: { type: 'object', properties: {} },
       execute: async (_args: unknown, ctx: ExecutionContext): Promise<ToolResult> => {
         if (!ctx.isGroup || !ctx.chatJid.endsWith('@g.us')) return { success: false, message: 'Run this permission action inside the WhatsApp group you want to disable.' };
@@ -206,25 +206,25 @@ export function createCourseMaterialsPlugin(
         if (!isOwner) return { success: false, message: 'Only the bot owner can revoke automatic study-post permission for a group.' };
         const disabled = await studyCheckInService.disableGroup(ctx.chatJid);
         return disabled
-          ? { success: true, message: 'Automatic quizzes and study reminders are disabled for this group. Existing study schedules have been paused.' }
+          ? { success: true, message: 'Automatic study reminders are disabled for this group. Existing study schedules have been paused.' }
           : { success: true, message: 'This group did not have automatic study-post permission enabled.' };
       },
     },
     {
       name: 'pause_study_checkins',
-      description: 'Pauses automatic course quizzes and study reminder check-ins for the current private chat.',
+      description: 'Pauses automatic study reminder check-ins for the current private chat.',
       parameters: { type: 'object', properties: {} },
       execute: async (_args: unknown, ctx: ExecutionContext): Promise<ToolResult> => {
         if (ctx.isGroup || ctx.chatJid.endsWith('@g.us')) return { success: false, message: 'Study check-ins can only be managed in a private chat.' };
         const paused = await studyCheckInService.pause(ctx.chatJid);
         return paused
-          ? { success: true, message: 'Automatic study check-ins and surprise quizzes are paused for this chat. Say “resume study check-ins” whenever you want them back.' }
+          ? { success: true, message: 'Automatic study reminders are paused for this chat. Say “resume study check-ins” whenever you want them back.' }
           : { success: true, message: 'There is no active automatic study-check-in schedule in this chat.' };
       },
     },
     {
       name: 'resume_study_checkins',
-      description: 'Resumes automatic course quizzes and study reminder check-ins for the current private chat.',
+      description: 'Resumes automatic study reminder check-ins for the current private chat.',
       parameters: { type: 'object', properties: {} },
       execute: async (_args: unknown, ctx: ExecutionContext): Promise<ToolResult> => {
         if (ctx.isGroup || ctx.chatJid.endsWith('@g.us')) return { success: false, message: 'Study check-ins can only be managed in a private chat.' };

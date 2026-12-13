@@ -221,8 +221,12 @@ export class PluginRegistry {
     if (asksCourseList || asksScopedFileList || asksCourseOutline || folderAction || (summaryIntent && courseConversation?.isFollowUp)) {
       selected.add('list_course_pdfs');
     }
-    if (/\b(?:send|share|give|attach|provide|drop|forward)\b/.test(text)
-      && (/\b(?:course pdf|pdf|lecture notes?|handout|course material)\b/.test(text) || hasActiveCourse)) {
+    const directCoursePdfSend = /\b(?:send|share|give|attach|provide|drop|forward)\b/.test(text)
+      && (/\b(?:course pdf|pdf|lecture notes?|handout|course material)\b/.test(text) || hasActiveCourse);
+    const inheritedCoursePdfSend = Boolean(courseConversation?.isFollowUp)
+      && /\b(?:send|share|give|attach|provide|drop|forward)\b.{0,100}\b(?:pdf|file|document|notes?)\b/i.test(courseConversation?.query || '')
+      && /\b(?:the one|one you have|your index|in your index)\b/.test(text);
+    if (directCoursePdfSend || inheritedCoursePdfSend) {
       selected.add('send_course_pdf');
     }
     if (/\b(?:sync|refresh|reindex|update)\b/.test(text) && /\b(?:course pdfs?|course materials?|drive(?: index| folder)?|lecture notes?)\b/.test(text)) {

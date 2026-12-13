@@ -24,7 +24,7 @@ async function main() {
     import('../dist/config/env.js'),
     import('../dist/agent/harness.js'),
   ]);
-  const { getCurrentEvidenceContext, isExplicitWebLookupRequest, requiresCurrentWebEvidence } = await import('../dist/agent/query-intent.js');
+  const { getCurrentEvidenceContext, isDirectContactSendRequest, isExplicitWebLookupRequest, requiresCurrentWebEvidence } = await import('../dist/agent/query-intent.js');
   const { contactService } = await import('../dist/memory/contact-service.js');
 
   await initDatabase();
@@ -156,6 +156,10 @@ async function main() {
   assert.equal(requiresCurrentWebEvidence('Who won the match today?'), true, 'A current sports result question needs live evidence.');
   assert.equal(requiresCurrentWebEvidence('What is the weather in Lagos right now?'), true, 'A current weather question needs live evidence.');
   assert.equal(requiresCurrentWebEvidence('Can you tell me the latest news in technology?'), true, 'A polite current-news request needs live evidence.');
+  assert.equal(requiresCurrentWebEvidence('Compare the latest AI model benchmark results.'), true,
+    'Current AI benchmark comparisons must route to live evidence.');
+  assert.equal(requiresCurrentWebEvidence('Which AI model currently leads the benchmark leaderboard?'), true,
+    'Current model leaderboard questions must route to live evidence.');
   assert.equal(requiresCurrentWebEvidence('Search the web for the official documentation.'), true, 'An explicit online lookup should use web search.');
   assert.equal(requiresCurrentWebEvidence('Do not perform a live web search for everything.'), false, 'A correction against broad searching must not trigger a web lookup.');
   assert.equal(isExplicitWebLookupRequest('Stop performing a live web search for everything.'), false, 'A request to stop web searches must not count as an explicit search request.');
@@ -170,6 +174,12 @@ async function main() {
   assert.equal(getCurrentEvidenceContext('and Ronaldo?', ['How many goals did Messi score this season?']).required, true,
     'An explicit short entity follow-up must retain the live lookup context.');
   assert.equal(requiresCurrentWebEvidence('Search my contacts for Alex.'), false, 'An internal contact search must not route to the web.');
+  assert.equal(isDirectContactSendRequest('IFT 211 pdf send it to me'), false,
+    'A course PDF request ending in “send it to me” is not a contact dispatch.');
+  assert.equal(isDirectContactSendRequest('Send me IFT 211 PDF'), false,
+    'A PDF request addressed to the bot owner is not a contact dispatch.');
+  assert.equal(isDirectContactSendRequest('Send Alex a message saying I am running late'), true,
+    'A named-recipient message remains a contact dispatch.');
   const namesFor = async (message) => (await pluginRegistry.getRelevantToolDefinitions(message, false, chatJid))
     .map((tool) => tool.function.name);
   assert(!(await namesFor('Don’t be stupid, stop performing a live web search for everything.')).includes('web_search'),
@@ -179,6 +189,10 @@ async function main() {
   assert(!(await namesFor('That match today was a good one.')).includes('web_search'), 'A casual comment about a match must not expose live web search.');
   assert((await namesFor('Who won the match today?')).includes('web_search'), 'A live result question must expose live web search.');
   assert((await namesFor('Can you tell me the latest news in technology?')).includes('web_search'), 'A current-news question must expose live web search to the model.');
+  assert((await namesFor('Compare the latest AI model benchmark results.')).includes('web_search'),
+    'Current AI benchmark comparisons must expose live web search to the model.');
+  assert(!(await namesFor('IFT 211 pdf send it to me')).includes('send_message_to_contact'),
+    'A PDF request must not be routed as contact dispatch.');
   assert((await namesFor('yes')).includes('send_message_to_contact') === false, 'Bare yes must not expose direct message dispatch without a pending send confirmation.');
   await chatLogger.logOutboundMessage(chatJid, 'Would you like me to send the message to Alex now?');
   assert(!(await namesFor('yes')).includes('send_message_to_contact'), 'A generic yes must never infer contact dispatch from earlier chat history.');

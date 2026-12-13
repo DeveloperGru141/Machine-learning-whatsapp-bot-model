@@ -2,7 +2,7 @@ import { extractCourseSelection, shouldSearchCourseMaterials } from './study-int
 
 const COURSE_CODE = /\b[A-Z]{2,6}[\s_-]?\d{2,4}\b/i;
 const COURSE_ANCHOR = /\b(?:course\s+(?:pdfs?|materials?|notes?|folder|content|index|bundle|topics?|units?)|lecture\s+(?:pdfs?|notes?|slides?|materials?)|class\s+notes?|handouts?|syllabi|syllabus|drive\s+(?:folder|files?|materials?)|indexed\s+(?:course\s+)?(?:files?|materials?|pdfs?|bundle))\b/i;
-const COURSE_FOLLOW_UP = /\b(?:it|its|this|that|these|those|them|they|same|next|another|more|continue|elaborate|page one|first page|from page|in that folder|the folder|the pdf|the notes|what about|and then|summari[sz]e|list|show|find|check|send|share|topics?|outline|units?|chapters?|contents?|covered|syllabus|bundle)\b/i;
+const COURSE_FOLLOW_UP = /\b(?:it|its|this|that|these|those|them|they|same|next|another|more|continue|elaborate|page one|first page|from page|in that folder|the folder|the pdf|the notes|the one|one you have|your index|in your index|indexed|what about|and then|summari[sz]e|list|show|find|check|send|share|topics?|outline|units?|chapters?|contents?|covered|syllabus|bundle)\b/i;
 const FOLDER_REFERENCE = /\b(?:under|inside|in|from)\s+(?:the\s+)?(.{2,100}?)\s+folder\b/i;
 
 function cleanMessage(value: string): string {
@@ -62,6 +62,16 @@ export function applyCourseScopeToToolArguments(
     && typeof toolArgs.folder !== 'string'
     && typeof toolArgs.course_name !== 'string') {
     return { ...toolArgs, course_or_folder: scope };
+  }
+  if (toolName === 'send_course_pdf') {
+    const currentFileName = typeof toolArgs.file_name === 'string' ? toolArgs.file_name.trim() : '';
+    const baseFileName = currentFileName || courseConversation.query;
+    return {
+      ...toolArgs,
+      file_name: baseFileName.toLocaleLowerCase().includes(scope.toLocaleLowerCase())
+        ? baseFileName.slice(0, 180)
+        : `${baseFileName} ${scope}`.trim().slice(0, 180),
+    };
   }
   return toolArgs;
 }
