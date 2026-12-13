@@ -553,6 +553,11 @@ The requested live web lookup did not produce verifiable results. The user permi
             continue;
           }
 
+          if (toolName === 'start_course_drill' && courseDrillStartedThisTurn) {
+            toolOutputs.push('[start_course_drill result]: This message already started one drill. Do not ask another question unless the user explicitly requests another drill.');
+            continue;
+          }
+
           if (executedToolCount >= 5) {
             console.warn('[AgentHarness] Blocked tool call after the per-turn limit of 5.');
             toolOutputs.push('[Tool call blocked]: The per-message tool limit was reached.');

@@ -182,6 +182,40 @@ async function testHarnessContinuations() {
     assert.match(replies.pop(), /verified current AI model benchmark results/i);
 
     calls.length = 0;
+    const explicitDrillRequest = 'Drill me on UIL IFT 201';
+    contextManager.buildManagedContext = async () => ({
+      messages: [
+        { role: 'system', content: 'One drill question only.' },
+        { role: 'user', content: `Ademola: ${explicitDrillRequest}` },
+      ],
+      tokenBudgetUsed: 100,
+    });
+    const courseDrillTool = { type: 'function', function: { name: 'start_course_drill', parameters: { type: 'object', properties: {} } } };
+    pluginRegistry.getRelevantToolDefinitions = async () => [courseDrillTool];
+    let drillCalls = 0;
+    pluginRegistry.executeTool = async (name) => {
+      assert.equal(name, 'start_course_drill');
+      drillCalls += 1;
+      return { success: true, message: 'Ask one course question.', data: 'Excerpt supporting one question.' };
+    };
+    const drillResponses = [
+      response(null, 'tool_calls', [
+        { id: 'call-drill-one', type: 'function', function: { name: 'start_course_drill', arguments: '{"course_or_pdf":"IFT 201"}' } },
+        { id: 'call-drill-two', type: 'function', function: { name: 'start_course_drill', arguments: '{"course_or_pdf":"IFT 201 startups"}' } },
+      ]),
+      response('One question from the course material?'),
+    ];
+    llmClient.chatCompletion = async (params) => {
+      calls.push(params);
+      const next = drillResponses.shift();
+      assert(next, 'Explicit drill should use one tool call batch and one final answer.');
+      return next;
+    };
+    await harness.handleMessage(explicitDrillRequest, context);
+    assert.equal(drillCalls, 1, 'Even if the model requests multiple drill calls, only one question may start per user message.');
+    assert.match(replies.pop(), /one question/i);
+
+    calls.length = 0;
     pluginRegistry.getRelevantToolDefinitions = async () => [{ function: { name: 'simulated_tool', parameters: { type: 'object', properties: {} } } }];
     const toolResponses = [
       response(null, 'tool_calls', [{ id: 'call-1', type: 'function', function: { name: 'simulated_tool', arguments: '{}' } }]),
