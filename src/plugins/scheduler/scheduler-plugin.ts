@@ -18,6 +18,10 @@ import {
   rescheduleRecurringTask,
   getActiveDailyBroadcasts,
   cancelScheduledTask,
+  disableChatReminders,
+  enableChatReminders,
+  areChatRemindersDisabled,
+  cancelPendingStudyReminders,
   getTimeZoneParts,
 } from './scheduler-db.js';
 import { chatLogger } from '../../memory/chat-logger.js';
@@ -28,6 +32,7 @@ import { db } from '../../memory/db.js';
 import { userProfileManager } from '../../memory/user-profiles.js';
 import { contactService } from '../../memory/contact-service.js';
 import { fetchPublicHttpUrl, readLimitedResponse } from '../../security/url-policy.js';
+import { isStudyReminderContent } from '../../agent/reminder-intent.js';
 import {
   broadcastMorningGroupMotivation,
   broadcastEveningGroupRoundup,
@@ -790,6 +795,11 @@ export class SchedulerPlugin implements IPlugin {
   public async onLoad(): Promise<void> {
     console.log('[Scheduler] Initializing reminder scheduler loop (every 30s)...');
 
+    const cancelledStudyReminders = await cancelPendingStudyReminders();
+    if (cancelledStudyReminders > 0) {
+      console.log(`[Scheduler] Cancelled ${cancelledStudyReminders} legacy study reminder(s).`);
+    }
+
     // Seed motivational quotes from WhatsApp channel Quotes📖 (0029Vb7S3VAFCCoXEIdW5n2k)
     await seedChannelQuotesIfEmpty();
     // Automatically ensure daily morning health status report is registered for owner Ademola (08108574293)
@@ -826,6 +836,14 @@ export class SchedulerPlugin implements IPlugin {
     try {
       const ownerPhone = '2348108574293';
       const ownerJid = `${ownerPhone}@s.whatsapp.net`;
+      if (await areChatRemindersDisabled(ownerJid)) {
+        await db.prepare(`
+          UPDATE scheduled_tasks SET status = 'cancelled'
+          WHERE chat_jid = ? AND topic = 'owner_health_report' AND status = 'pending'
+        `).run(ownerJid);
+        console.log('[Scheduler] Owner reminders are disabled; the daily health message remains stopped.');
+        return;
+      }
       const existing = await db
         .prepare(`SELECT id, fire_at FROM scheduled_tasks WHERE chat_jid = ? AND topic = 'owner_health_report' AND status = 'pending'`)
         .get(ownerJid) as { id: number; fire_at: number } | undefined;
@@ -1064,6 +1082,11 @@ export class SchedulerPlugin implements IPlugin {
       console.log(`[Scheduler] Found ${dueTasks.length} due task(s) to process.`);
 
       for (const task of dueTasks) {
+        if (await areChatRemindersDisabled(task.chat_jid)) {
+          await cancelScheduledTask(task.id);
+          continue;
+        }
+
         if (!socket || !socket.user?.id) {
           console.warn(
             `[Scheduler] Task #${task.id} is due, but WhatsApp socket is not yet authenticated/connected. Will retry in next cycle.`
@@ -1153,6 +1176,10 @@ export class SchedulerPlugin implements IPlugin {
             await setBotSetting('last_owner_health_report_date', getTodayWatDate());
             try {
               const outboundText = await generateMorningContent('owner_health_report', task.custom_prompt || task.message);
+              if (await areChatRemindersDisabled(task.chat_jid)) {
+                await cancelScheduledTask(task.id);
+                continue;
+              }
               if (task.chat_jid === 'status@broadcast') {
                 await sendStatusOnce(socket, { text: outboundText }, { backgroundColor: '#2b2d42', font: 1 }, await getStatusRecipientJids(socket), outboundText, `[Status: Owner Health Report] ${outboundText}`);
               } else {
@@ -1185,8 +1212,16 @@ export class SchedulerPlugin implements IPlugin {
           }
 
           if (task.chat_jid === 'status@broadcast') {
+            if (await areChatRemindersDisabled(task.chat_jid)) {
+              await cancelScheduledTask(task.id);
+              continue;
+            }
             await sendStatusOnce(socket, { text: outboundText }, { backgroundColor: '#2b2d42', font: 1 }, await getStatusRecipientJids(socket), outboundText, `[Status: Scheduled Broadcast] ${outboundText}`);
           } else {
+            if (await areChatRemindersDisabled(task.chat_jid)) {
+              await cancelScheduledTask(task.id);
+              continue;
+            }
             await socket.sendMessage(task.chat_jid, {
               text: outboundText,
               mentions: task.sender_jid ? [task.sender_jid] : [],
@@ -1332,6 +1367,9 @@ export class SchedulerPlugin implements IPlugin {
           if (!args.message || args.message.trim().length === 0) {
             return { success: false, message: 'Reminder message cannot be empty.' };
           }
+          if (isStudyReminderContent(args.message)) {
+            return { success: false, message: 'Study reminders are disabled.' };
+          }
 
           const rawTime = args.time || args.time_of_day || args.at;
           let fireAt = 0;
@@ -1348,6 +1386,7 @@ export class SchedulerPlugin implements IPlugin {
             fireAt = Date.now() + 10 * 60 * 1000;
           }
 
+          await enableChatReminders(ctx.chatJid);
           const taskId = await insertScheduledTask(ctx.chatJid, ctx.senderJid, args.message.trim(), fireAt, null, 'custom');
           const scheduledDate = new Date(fireAt);
           const timeFormatted = scheduledDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
@@ -1359,6 +1398,24 @@ export class SchedulerPlugin implements IPlugin {
           };
         } catch (err: any) {
           return { success: false, message: `Failed to set reminder: ${err.message}` };
+        }
+      },
+    },
+    {
+      name: 'stop_chat_reminders',
+      description: 'Stops pending scheduled messages and proactive check-ins for the current chat until a new reminder or schedule is explicitly requested.',
+      parameters: { type: 'object', properties: {} },
+      execute: async (_args: Record<string, never>, ctx: ExecutionContext): Promise<ToolResult> => {
+        try {
+          const cancelled = await disableChatReminders(ctx.chatJid);
+          return {
+            success: true,
+            message: `Reminders stopped for this chat. ${cancelled} pending reminder(s) were cancelled.`,
+            data: { cancelled },
+          };
+        } catch (err: any) {
+          console.error('[Scheduler] Could not update reminder preference:', err?.message || err);
+          return { success: false, message: 'Could not update the reminder preference.' };
         }
       },
     },
@@ -1424,6 +1481,9 @@ export class SchedulerPlugin implements IPlugin {
           }
           const timeOfDay = args.time_of_day?.trim() || '07:00';
           const topic = args.topic.trim();
+          if (isStudyReminderContent(`${topic}\n${args.custom_prompt || ''}`)) {
+            return { success: false, message: 'Study reminders are disabled.' };
+          }
 
           const fireAt = getNextFireAtForTimeOfDay(timeOfDay);
           const nextDate = new Date(fireAt).toLocaleString([], {
@@ -1434,6 +1494,7 @@ export class SchedulerPlugin implements IPlugin {
             minute: '2-digit',
           });
 
+          await enableChatReminders(targetChat);
           const taskId = await insertScheduledTask(
             targetChat,
             ctx.senderJid,

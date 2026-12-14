@@ -72,7 +72,6 @@ export class OutboundSender {
     chatJid: string,
     quoted?: WAMessage,
     isOwnerCommand?: boolean,
-    isProactiveCheckIn?: boolean,
     isReply: boolean = true
   ): Promise<boolean> {
     if (restrictionGuard.blocksJid(chatJid)) {
@@ -87,7 +86,6 @@ export class OutboundSender {
       isReplyToInbound: isReply || Boolean(quoted),
       isGroupMention: isReply || Boolean(quoted),
       isOwnerCommand,
-      isProactiveCheckIn,
     });
 
     if (!check.allowed) {
@@ -193,12 +191,11 @@ export class OutboundSender {
     text: string,
     quoted?: WAMessage,
     isOwnerCommand?: boolean,
-    isProactiveCheckIn?: boolean,
     mentions?: string[],
     isReply: boolean = true,
     logChatJid?: string
   ): Promise<any> {
-    if (!this.checkSafety(chatJid, quoted, isOwnerCommand, isProactiveCheckIn, isReply)) return null;
+    if (!this.checkSafety(chatJid, quoted, isOwnerCommand, isReply)) return null;
 
     const cleanText = this.sanitizeOutboundText(text);
     if (!cleanText || !cleanText.trim()) {
@@ -271,7 +268,7 @@ export class OutboundSender {
     mentions?: string[],
     isReply: boolean = true
   ): Promise<any> {
-    if (!this.checkSafety(chatJid, quoted, false, false, isReply)) return null;
+    if (!this.checkSafety(chatJid, quoted, false, isReply)) return null;
 
     const safeQuoted = this.sanitizeQuoted(chatJid, quoted);
     const buffer = typeof bufferOrPath === 'string'
@@ -320,7 +317,7 @@ export class OutboundSender {
     quoted?: WAMessage,
     isReply: boolean = true
   ): Promise<any> {
-    if (!this.checkSafety(chatJid, quoted, false, false, isReply)) return null;
+    if (!this.checkSafety(chatJid, quoted, false, isReply)) return null;
 
     const safeQuoted = this.sanitizeQuoted(chatJid, quoted);
     const content = Buffer.isBuffer(bufferOrUrl)
@@ -359,7 +356,7 @@ export class OutboundSender {
     quoted?: WAMessage,
     isReply: boolean = true
   ): Promise<any> {
-    if (!this.checkSafety(chatJid, quoted, false, false, isReply)) return null;
+    if (!this.checkSafety(chatJid, quoted, false, isReply)) return null;
 
     const safeQuoted = this.sanitizeQuoted(chatJid, quoted);
     const content = Buffer.isBuffer(bufferOrUrl)
@@ -417,7 +414,7 @@ export class OutboundSender {
     quoted?: WAMessage,
     isReply: boolean = true
   ): Promise<any> {
-    if (!this.checkSafety(chatJid, quoted, false, false, isReply)) return null;
+    if (!this.checkSafety(chatJid, quoted, false, isReply)) return null;
 
     const safeQuoted = this.sanitizeQuoted(chatJid, quoted);
     const content = Buffer.isBuffer(bufferOrUrl)
@@ -464,7 +461,7 @@ export class OutboundSender {
     quoted?: WAMessage,
     isReply: boolean = true
   ): Promise<any> {
-    if (!this.checkSafety(chatJid, quoted, false, false, isReply)) return null;
+    if (!this.checkSafety(chatJid, quoted, false, isReply)) return null;
 
     const safeQuoted = this.sanitizeQuoted(chatJid, quoted);
     const cleanNumber = phoneNumber.replace(/[^0-9]/g, '');

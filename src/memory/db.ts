@@ -481,59 +481,6 @@ export async function initDatabase() {
     );
     CREATE INDEX IF NOT EXISTS idx_course_sync_file_status_updated ON course_sync_file_status(updated_at);
 
-    -- One active, source-grounded quiz question per chat, with a short expiry.
-    CREATE TABLE IF NOT EXISTS course_study_drill_sessions (
-      chat_jid TEXT PRIMARY KEY,
-      source_text TEXT NOT NULL,
-      file_name TEXT NOT NULL,
-      page_start INTEGER NOT NULL,
-      page_end INTEGER NOT NULL,
-      created_at INTEGER NOT NULL,
-      expires_at INTEGER NOT NULL
-    );
-
-    -- Opt-in-by-engagement study check-ins: activated only after a DM matches an indexed course PDF.
-    CREATE TABLE IF NOT EXISTS course_study_engagement (
-      chat_jid TEXT PRIMARY KEY,
-      sender_jid TEXT NOT NULL,
-      course_query TEXT NOT NULL,
-      file_name TEXT NOT NULL,
-      course_path TEXT NOT NULL DEFAULT '',
-      is_group INTEGER NOT NULL DEFAULT 0,
-      last_study_at INTEGER NOT NULL,
-      next_check_at INTEGER NOT NULL,
-      last_checkin_at INTEGER,
-      paused INTEGER NOT NULL DEFAULT 0,
-      updated_at INTEGER NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS idx_course_study_engagement_due
-      ON course_study_engagement(paused, next_check_at, last_study_at);
-
-    -- Automatic study posts are allowed in groups only after an owner grants permission.
-    CREATE TABLE IF NOT EXISTS group_study_checkin_permissions (
-      group_jid TEXT PRIMARY KEY,
-      enabled INTEGER NOT NULL DEFAULT 1,
-      granted_by TEXT NOT NULL,
-      updated_at INTEGER NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS course_study_checkin_history (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      chat_jid TEXT NOT NULL,
-      content_hash TEXT NOT NULL,
-      sent_at INTEGER NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS idx_course_study_checkin_history_daily
-      ON course_study_checkin_history(chat_jid, sent_at);
-
-    CREATE TABLE IF NOT EXISTS study_reminder_history (
-      chat_jid TEXT NOT NULL,
-      content_hash TEXT NOT NULL,
-      used_at INTEGER NOT NULL,
-      PRIMARY KEY (chat_jid, content_hash)
-    );
-    CREATE INDEX IF NOT EXISTS idx_study_reminder_history_used ON study_reminder_history(chat_jid, used_at);
-
     -- Anti-ViewOnce Media Vault (captured view-once images/videos/audio)
     CREATE TABLE IF NOT EXISTS view_once_messages (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -563,12 +510,6 @@ export async function initDatabase() {
     } catch {
       // The course path was added by an earlier startup.
     }
-  }
-
-  try {
-    await db.exec(`ALTER TABLE course_study_engagement ADD COLUMN course_path TEXT NOT NULL DEFAULT '';`);
-  } catch {
-    // The course scope was added by an earlier startup.
   }
 
   try {

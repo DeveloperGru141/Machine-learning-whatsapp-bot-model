@@ -500,8 +500,10 @@ export async function broadcastMorningGroupMotivation(
         continue;
       }
 
-      // 1. Detect group niche
-      const niche = detectGroupNiche(group.subject);
+      // Study-related messages are not part of automatic group content. Academic
+      // groups receive neutral general-growth copy rather than study prompts.
+      const detectedNiche = detectGroupNiche(group.subject);
+      const niche: QuoteNiche = detectedNiche === 'academic_discipline' ? 'general_growth' : detectedNiche;
 
       // 2. Reserve a never-before-used quote for this group. The content ledger
       // is atomic so manual and scheduled broadcasts cannot pick the same quote.

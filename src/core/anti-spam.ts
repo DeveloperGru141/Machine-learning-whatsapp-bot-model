@@ -34,10 +34,23 @@ export class AntiSpamFilter {
     if (!groupJid.endsWith('@g.us') || !sock?.groupMetadata) return false;
     try {
       const meta = await sock.groupMetadata(groupJid);
-      const botNumber = (sock.user?.id || '').split(':')[0] + '@s.whatsapp.net';
-      const botParticipant = meta.participants?.find(
-        (p: any) => p.id === sock.user?.id || p.id === botNumber
-      );
+      const normalizeJid = (value: unknown, defaultServer = 's.whatsapp.net'): string => {
+        if (typeof value !== 'string' || !value) return '';
+        const [local, server = defaultServer] = value.split('@');
+        return `${local.split(':')[0]}@${server}`;
+      };
+      const botId = normalizeJid(sock.user?.id);
+      const botPhone = String(config.bot.pairingPhoneNumber || '')
+        .replace(/\D/g, '') ||
+        (botId.endsWith('@s.whatsapp.net') ? botId.split('@')[0].replace(/\D/g, '') : '');
+      const botLid = normalizeJid(sock.user?.lid, 'lid');
+      const botParticipant = meta.participants?.find((participant: any) => {
+        const participantId = normalizeJid(participant.id);
+        const participantLid = normalizeJid(participant.lid, 'lid');
+        return participantId === botId ||
+          (Boolean(botPhone) && participantId === `${botPhone}@s.whatsapp.net`) ||
+          (Boolean(botLid) && (participantId === botLid || participantLid === botLid));
+      });
       return botParticipant?.admin === 'admin' || botParticipant?.admin === 'superadmin';
     } catch {
       return false;
@@ -95,6 +108,13 @@ export class AntiSpamFilter {
     if (userProfileManager.isOwner(senderJid) || config.bot.owners.includes(rawNumber)) {
       return { isSpam: false, action: 'none' };
     }
+
+    // Do not police group members or post moderator-style warnings unless the bot
+    // currently has admin rights in that group. Without that authority, spam
+    // handling is not the bot's role.
+    const isGroup = chatJid.endsWith('@g.us');
+    const botAdmin = isGroup ? await this.isBotAdmin(sock, chatJid) : false;
+    if (isGroup && !botAdmin) return { isSpam: false, action: 'none' };
 
     const now = Date.now();
     let stats = this.userStats.get(senderJid);
@@ -178,9 +198,7 @@ export class AntiSpamFilter {
     } else {
       // 3rd offense: attempt kick if bot is admin
       action = 'kick';
-      const isGroup = chatJid.endsWith('@g.us');
       if (isGroup) {
-        const botAdmin = await this.isBotAdmin(sock, chatJid);
         if (botAdmin) {
           try {
             await sock.groupParticipantsUpdate(chatJid, [senderJid], 'remove');

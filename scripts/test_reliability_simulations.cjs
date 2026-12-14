@@ -45,7 +45,6 @@ async function testHarnessContinuations() {
   const calls = [];
   const replies = [];
   const ownerJid = '2348108574293@s.whatsapp.net';
-  await db.prepare('DELETE FROM study_reminder_history WHERE chat_jid = ?').run(ownerJid);
   const context = {
     sock: { user: { id: ownerJid }, sendPresenceUpdate: async () => {} },
     chatJid: ownerJid,
@@ -89,17 +88,17 @@ async function testHarnessContinuations() {
     assert(calls[1].messages.some((message) => message.role === 'assistant' && message.content === 'The first part of the answer'), 'Continuation must include the partial answer');
 
     calls.length = 0;
-    llmClient.chatCompletion = async () => response('Binary search repeatedly halves a sorted search interval.');
+    contextManager.buildManagedContext = async () => ({
+      messages: [
+        { role: 'system', content: 'Answer plainly.' },
+        { role: 'user', content: 'Ademola: Explain binary search.' },
+      ],
+      tokenBudgetUsed: 100,
+    });
+    llmClient.chatCompletion = async () => response('Binary search repeatedly halves a sorted interval.');
     await harness.handleMessage('Explain binary search', context);
-    const studyReply = replies.pop();
-    assert.match(studyReply, /📚 Study nudge:/, 'A qualifying study answer can receive an occasional reminder.');
-    assert.strictEqual((studyReply.match(/Study nudge:/g) || []).length, 1, 'Study answers must not receive duplicate reminders.');
-
-    calls.length = 0;
-    llmClient.chatCompletion = async () => response('Sorting is an operation that arranges values according to an order.');
-    await harness.handleMessage('Explain sorting algorithms', context);
-    const nextStudyReply = replies.pop();
-    assert.doesNotMatch(nextStudyReply, /Study nudge:/, 'The harness must not append a nudge to every academic reply.');
+    assert.equal(replies.pop(), 'Binary search repeatedly halves a sorted interval.',
+      'Course explanations must not receive automatic study nudges.');
 
     calls.length = 0;
     const courseTopicQuestion = 'We want to study UIL IFT 201 today. What topics are under the course?';
@@ -151,7 +150,7 @@ async function testHarnessContinuations() {
     assert.match(replies.pop(), /indexed course PDFs/i);
 
     calls.length = 0;
-    const currentNewsQuestion = 'Compare the latest AI model benchmark results.';
+    const currentNewsQuestion = 'Compare the latest AI model benchmarks for Anthropic and Google.';
     contextManager.buildManagedContext = async () => ({
       messages: [
         { role: 'system', content: 'Use live search for current AI benchmark results.' },
@@ -162,11 +161,13 @@ async function testHarnessContinuations() {
     pluginRegistry.getRelevantToolDefinitions = async (routingMessage) =>
       String(routingMessage).includes('current latest') ? [webSearchTool] : [];
     const liveSearchResponses = [
-      response(null, 'tool_calls', [{ id: 'call-web-search', type: 'function', function: { name: 'web_search', arguments: '{"query":"latest AI model benchmark results"}' } }]),
+      response(null, 'tool_calls', [{ id: 'call-web-search', type: 'function', function: { name: 'web_search', arguments: '{"queries":["latest Anthropic AI model benchmarks","latest Google AI model benchmarks"]}' } }]),
       response('Here are the verified current AI model benchmark results.'),
     ];
-    pluginRegistry.executeTool = async (name) => {
+    let dispatchedSearchArgs;
+    pluginRegistry.executeTool = async (name, args) => {
       assert.equal(name, 'web_search', 'The current-information request should execute the live search tool.');
+      dispatchedSearchArgs = args;
       return { success: true, message: 'Fresh result summary', evidence: { kind: 'live', fetchedAt: Date.now(), sources: ['https://news.example.com/latest'] } };
     };
     llmClient.chatCompletion = async (params) => {
@@ -179,41 +180,11 @@ async function testHarnessContinuations() {
     assert.deepEqual((calls[0]?.tools || []).map((tool) => tool.function.name), ['web_search'],
       'The harness must expose web_search to the model for an explicit current-news question.');
     assert.equal(calls[0]?.tool_choice, 'required', 'The harness should require the current lookup for live facts.');
+    assert.deepEqual(dispatchedSearchArgs, {
+      queries: ['latest Anthropic AI model benchmarks', 'latest Google AI model benchmarks'],
+      force_live: true,
+    }, 'The harness must keep distinct model search queries and force Firecrawl for them.');
     assert.match(replies.pop(), /verified current AI model benchmark results/i);
-
-    calls.length = 0;
-    const explicitDrillRequest = 'Drill me on UIL IFT 201';
-    contextManager.buildManagedContext = async () => ({
-      messages: [
-        { role: 'system', content: 'One drill question only.' },
-        { role: 'user', content: `Ademola: ${explicitDrillRequest}` },
-      ],
-      tokenBudgetUsed: 100,
-    });
-    const courseDrillTool = { type: 'function', function: { name: 'start_course_drill', parameters: { type: 'object', properties: {} } } };
-    pluginRegistry.getRelevantToolDefinitions = async () => [courseDrillTool];
-    let drillCalls = 0;
-    pluginRegistry.executeTool = async (name) => {
-      assert.equal(name, 'start_course_drill');
-      drillCalls += 1;
-      return { success: true, message: 'Ask one course question.', data: 'Excerpt supporting one question.' };
-    };
-    const drillResponses = [
-      response(null, 'tool_calls', [
-        { id: 'call-drill-one', type: 'function', function: { name: 'start_course_drill', arguments: '{"course_or_pdf":"IFT 201"}' } },
-        { id: 'call-drill-two', type: 'function', function: { name: 'start_course_drill', arguments: '{"course_or_pdf":"IFT 201 startups"}' } },
-      ]),
-      response('One question from the course material?'),
-    ];
-    llmClient.chatCompletion = async (params) => {
-      calls.push(params);
-      const next = drillResponses.shift();
-      assert(next, 'Explicit drill should use one tool call batch and one final answer.');
-      return next;
-    };
-    await harness.handleMessage(explicitDrillRequest, context);
-    assert.equal(drillCalls, 1, 'Even if the model requests multiple drill calls, only one question may start per user message.');
-    assert.match(replies.pop(), /one question/i);
 
     calls.length = 0;
     pluginRegistry.getRelevantToolDefinitions = async () => [{ function: { name: 'simulated_tool', parameters: { type: 'object', properties: {} } } }];
@@ -252,7 +223,7 @@ async function testHarnessContinuations() {
     });
     await harness.handleMessage('Run the simulated action', context);
     assert.strictEqual(calls.length, 1, 'A failed tool must not be sent to an LLM for error interpretation.');
-    assert.strictEqual(replies.pop(), "Sorry, I couldn't complete that just now. Please try again shortly.");
+    assert.strictEqual(replies.pop(), "That action isn’t available right now. Please try again shortly.");
 
     calls.length = 0;
     replies.length = 0;
@@ -267,7 +238,7 @@ async function testHarnessContinuations() {
     };
     await harness.handleMessage('Check the IFT 201 folder for PDFs', context);
     assert.equal(calls.length, 1, 'A blocked course lookup must not go back to the model to invent a result.');
-    assert.match(replies.pop(), /haven’t checked its contents/i,
+    assert.match(replies.pop(), /haven’t checked/i,
       'The bot must say a blocked folder lookup did not run instead of claiming it inspected the folder.');
 
     const bounded = boundToolOutput(`HEAD${'x'.repeat(100)}TAIL`, 80);

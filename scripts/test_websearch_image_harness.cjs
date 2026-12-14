@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 
 async function main() {
   const [
-    { webSearchPlugin, normalizeSearchSourceUrl, fetchLiveFootballScores },
+    { webSearchPlugin, normalizeSearchSourceUrl, normalizeFirecrawlSearchQueries, fetchLiveFootballScores },
     { hasFreshLiveEvidence },
     { ImageGenPlugin, imageGenPlugin, requestGeneratedImage },
     { pluginRegistry },
@@ -47,11 +47,17 @@ async function main() {
   assert.equal(normalizeSearchSourceUrl('https://news.google.com/articles/opaque-token?oc=5'), undefined);
   assert.equal(normalizeSearchSourceUrl('http://127.0.0.1/private'), undefined);
   assert.equal(normalizeSearchSourceUrl('https://localhost/internal'), undefined);
+  assert.deepEqual(normalizeFirecrawlSearchQueries({
+    queries: [' latest model benchmarks ', 'Latest Model Benchmarks', 'provider release updates', 'fourth query', 'fifth query'],
+  }), ['latest model benchmarks', 'provider release updates', 'fourth query'],
+  'Multi-search inputs must normalize whitespace, remove duplicates, and cap provider work at three queries.');
 
   const originalFetch = global.fetch;
   const previousFirecrawlApiKey = config.webSearch.firecrawlApiKey;
   const fetchCalls = [];
   const webSearchTool = webSearchPlugin.tools.find((tool) => tool.name === 'web_search');
+  assert.equal(webSearchTool.parameters.properties.queries.maxItems, 3,
+    'The model should receive bounded multi-query support for broad and comparative live questions.');
 
   try {
     config.webSearch.firecrawlApiKey = '';
@@ -115,6 +121,30 @@ async function main() {
     assert.equal(hasFreshLiveEvidence(firecrawlResult.evidence), true);
     assert.equal(fetchCalls.length, 1, 'Stable, unconfigured, and invalid requests must not call Firecrawl.');
 
+    const multiFetchCalls = [];
+    global.fetch = async (input, init) => {
+      const body = JSON.parse(init.body);
+      multiFetchCalls.push(body.query);
+      assert.equal(String(input), 'https://api.firecrawl.dev/v2/search');
+      if (body.query.includes('Provider B')) return new Response(JSON.stringify({ success: false }), { status: 503 });
+      return new Response(JSON.stringify({ success: true, data: { web: [
+        { title: 'Provider A current model results', url: 'https://publisher.example/models', description: 'Current benchmark findings for provider A support the comparison.' },
+        { title: 'Provider A release results', url: 'https://publisher.example/models', description: 'Duplicate publisher result should be kept only once.' },
+      ] } }), { status: 200 });
+    };
+    const multiSearch = await webSearchTool.execute(
+      { queries: ['Provider A model benchmarks', 'Provider B model benchmarks'], force_live: true },
+      { chatJid: 'test@s.whatsapp.net', senderJid: 'test@s.whatsapp.net' }
+    );
+    assert.deepEqual(multiFetchCalls.sort(), ['Provider A model benchmarks', 'Provider B model benchmarks'].sort(),
+      'Distinct requested searches should run independently through Firecrawl.');
+    assert.equal(multiSearch.success, true, 'One successful sub-search should preserve usable evidence when another fails.');
+    assert.equal(multiSearch.evidence.sources.length, 1, 'Duplicate publisher URLs must be deduplicated across sub-searches.');
+    assert.match(multiSearch.message, /1 of 2 requested search(?:es)? failed or returned no usable results/i,
+      'Partial results must disclose failed sub-searches to the model.');
+    assert.doesNotMatch(multiSearch.message, /https?:\/\//i,
+      'Multi-search synthesis data must not include publisher URLs.');
+
     const failedCalls = [];
     global.fetch = async (input, init) => {
       const requestUrl = String(input);
@@ -128,7 +158,8 @@ async function main() {
       { chatJid: 'test@s.whatsapp.net', senderJid: 'test@s.whatsapp.net' }
     );
     assert.equal(firecrawlFailure.success, false);
-    assert.match(firecrawlFailure.message, /HTTP 503/);
+    assert.match(firecrawlFailure.message, /no usable results.*could not be verified.*do not guess/i,
+      'Provider failure should become a safe, model-facing verification caveat.');
     assert.equal(failedCalls.length, 1, 'A Firecrawl failure must not invoke an alternate search provider.');
 
     global.fetch = async () => new Response(JSON.stringify({ success: true, data: { web: [

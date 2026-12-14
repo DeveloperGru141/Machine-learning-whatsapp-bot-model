@@ -1,4 +1,4 @@
-import { extractCourseSelection, shouldSearchCourseMaterials } from './study-intent.js';
+import { extractCourseSelection, shouldSearchCourseMaterials } from './course-intent.js';
 
 const COURSE_CODE = /\b[A-Z]{2,6}[\s_-]?\d{2,4}\b/i;
 const COURSE_ANCHOR = /\b(?:course\s+(?:pdfs?|materials?|notes?|folder|content|index|bundle|topics?|units?)|lecture\s+(?:pdfs?|notes?|slides?|materials?)|class\s+notes?|handouts?|syllabi|syllabus|drive\s+(?:folder|files?|materials?)|indexed\s+(?:course\s+)?(?:files?|materials?|pdfs?|bundle))\b/i;

@@ -2035,7 +2035,7 @@ export class WhatsAppClient {
         : 'Training consent is off. Your future messages will be excluded from training exports, and your prior live examples will be removed the next time the training dataset is rebuilt.';
       if (this.sock) {
         const isOwner = userProfileManager.isOwner(normalized.senderJid, normalized.senderName);
-        await OutboundSender.replyText(this.sock, normalized.chatJid, consentReply, msg, isOwner, false, undefined, true);
+        await OutboundSender.replyText(this.sock, normalized.chatJid, consentReply, msg, isOwner, undefined, true);
       }
       return;
     }
@@ -2125,7 +2125,6 @@ export class WhatsAppClient {
                   adminWarn,
                   undefined,
                   false,
-                  false,
                   [normalized.senderJid]
                 );
                 return;
@@ -2136,7 +2135,6 @@ export class WhatsAppClient {
                   normalized.chatJid,
                   pidginWarn,
                   undefined,
-                  false,
                   false,
                   [normalized.senderJid]
                 );
@@ -2287,7 +2285,6 @@ export class WhatsAppClient {
             relayNotice,
             undefined,
             true,
-            false,
             [activeRelay.requester_jid]
           );
         } else {
@@ -2430,7 +2427,6 @@ export class WhatsAppClient {
           text,
           safeQuoted,
           isOwner,
-          false,
           undefined,
           true
         );
@@ -2927,7 +2923,7 @@ export class WhatsAppClient {
             rawMessage: syntheticMsg,
             replyText: async (text: string) => {
               await antiBanEngine.simulateTypingPresence(sock, chat.chatJid, text, false, userMsgLen, false);
-              return trackDispatch(OutboundSender.replyText(sock, chat.chatJid, text, undefined, isOwner, false, undefined, true));
+              return trackDispatch(OutboundSender.replyText(sock, chat.chatJid, text, undefined, isOwner, undefined, true));
             },
             sendSticker: async (bufferOrPath: Buffer | string) =>
               trackDispatch(OutboundSender.sendSticker(sock, chat.chatJid, bufferOrPath, undefined, undefined, true)),

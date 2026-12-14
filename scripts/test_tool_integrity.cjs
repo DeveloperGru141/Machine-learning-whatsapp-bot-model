@@ -12,6 +12,7 @@ async function main() {
     { chatLogger },
     { config },
     { formatToolResultForSynthesis },
+    { AntiSpamFilter },
   ] = await Promise.all([
     import('../dist/memory/db.js'),
     import('../dist/plugins/web-search/search-plugin.js'),
@@ -23,13 +24,48 @@ async function main() {
     import('../dist/memory/chat-logger.js'),
     import('../dist/config/env.js'),
     import('../dist/agent/harness.js'),
+    import('../dist/core/anti-spam.js'),
   ]);
   const { getCurrentEvidenceContext, isDirectContactSendRequest, isExplicitWebLookupRequest, requiresCurrentWebEvidence } = await import('../dist/agent/query-intent.js');
+  const { isReminderOptOutRequest, isStudyReminderContent } = await import('../dist/agent/reminder-intent.js');
+  const { disableChatReminders, enableChatReminders, areChatRemindersDisabled, insertScheduledTask } = await import('../dist/plugins/scheduler/scheduler-db.js');
   const { contactService } = await import('../dist/memory/contact-service.js');
 
   await initDatabase();
   const suffix = `${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
   const safeSuffix = Math.random().toString(36).slice(2, 11);
+
+  // Passive group spam warnings belong only in groups where the bot is an admin.
+  const antiSpam = new AntiSpamFilter();
+  const spamChat = `spam-test-${suffix}@g.us`;
+  const spamSender = `234900${Date.now()}@s.whatsapp.net`;
+  let spamWarnings = 0;
+  const nonAdminSock = {
+    user: { id: '2347000000000@s.whatsapp.net' },
+    groupMetadata: async () => ({ participants: [{ id: '2347000000000@s.whatsapp.net', admin: null }] }),
+    sendMessage: async () => { spamWarnings++; },
+  };
+  let spamResult;
+  for (let i = 0; i < 6; i++) {
+    spamResult = await antiSpam.checkMessage(spamSender, spamChat, 'repeated spam message', nonAdminSock, {});
+  }
+  assert.deepEqual(spamResult, { isSpam: false, action: 'none' });
+  assert.equal(spamWarnings, 0, 'The bot must not post spam warnings or moderate groups where it is not an admin.');
+
+  const adminSpamSender = `234901${Date.now()}@s.whatsapp.net`;
+  const adminSock = {
+    ...nonAdminSock,
+    groupMetadata: async () => ({ participants: [
+      { id: '2347000000000@s.whatsapp.net', admin: 'admin' },
+      { id: adminSpamSender, admin: null },
+    ] }),
+  };
+  for (let i = 0; i < 5; i++) {
+    spamResult = await antiSpam.checkMessage(adminSpamSender, spamChat, 'repeated spam message', adminSock, {});
+  }
+  assert.equal(spamResult.isSpam, true);
+  assert.equal(spamWarnings, 1, 'Configured spam moderation should continue in groups where the bot is an admin.');
+  antiSpam.stop();
 
   // Search results must contain direct publisher URLs; search-engine redirects
   // and non-HTTP links are not accepted as evidence.
@@ -158,6 +194,16 @@ async function main() {
   assert.equal(requiresCurrentWebEvidence('Can you tell me the latest news in technology?'), true, 'A polite current-news request needs live evidence.');
   assert.equal(requiresCurrentWebEvidence('Compare the latest AI model benchmark results.'), true,
     'Current AI benchmark comparisons must route to live evidence.');
+  assert.equal(requiresCurrentWebEvidence('Search for the latest AI model benchmarks from Anthropic and Google.'), true,
+    'Search wording with current model evidence must expose live lookup.');
+  assert.equal(requiresCurrentWebEvidence("What's new with Anthropic model releases?"), true,
+    'New release questions should route to current web evidence.');
+  assert.equal(requiresCurrentWebEvidence('What are the latest WhatsApp Web releases and connection changes?'), true,
+    'Current release questions must route to live evidence across subjects.');
+  assert.equal(requiresCurrentWebEvidence('Find current product availability in Lagos.'), true,
+    'Current availability questions must route to live evidence.');
+  assert.equal(requiresCurrentWebEvidence('Tell me about AI model benchmarks.'), false,
+    'Stable background questions must not trigger Firecrawl just because they mention benchmarks.');
   assert.equal(requiresCurrentWebEvidence('Which AI model currently leads the benchmark leaderboard?'), true,
     'Current model leaderboard questions must route to live evidence.');
   assert.equal(requiresCurrentWebEvidence('Search the web for the official documentation.'), true, 'An explicit online lookup should use web search.');
@@ -182,6 +228,40 @@ async function main() {
     'A named-recipient message remains a contact dispatch.');
   const namesFor = async (message) => (await pluginRegistry.getRelevantToolDefinitions(message, false, chatJid))
     .map((tool) => tool.function.name);
+  assert.equal(isReminderOptOutRequest("Don't remind me about it again"), true,
+    'A direct request to stop reminders must be recognized before the LLM runs.');
+  assert.equal(isReminderOptOutRequest('No, remind me tomorrow'), false,
+    'A negative word elsewhere must not swallow a new reminder request.');
+  assert.equal(isReminderOptOutRequest('No dey remind me again'), true,
+    'Common Pidgin opt-out wording must also stop reminders.');
+  assert.equal(isStudyReminderContent('Give 15 minutes to IFT 211 notes'), true,
+    'Course note reminders must be blocked.');
+  assert.equal(isStudyReminderContent('Pick up the groceries'), false,
+    'Ordinary user-requested reminders remain available.');
+  await pluginRegistry.registerPlugin({
+    name: `ReminderOptOutFixture-${suffix}`,
+    version: '1.0.0',
+    description: 'Reminder routing fixture',
+    tools: [{
+      name: 'stop_chat_reminders',
+      description: 'Stops reminders for the current chat.',
+      parameters: { type: 'object', properties: {} },
+      execute: async () => ({ success: true }),
+    }],
+  });
+  const optOutTools = await namesFor("Don't remind me about it again");
+  assert(optOutTools.includes('stop_chat_reminders'));
+  assert(!optOutTools.includes('set_reminder'), 'An opt-out request must not be routed as a new reminder.');
+
+  const optOutChat = `reminder-optout-${suffix}@s.whatsapp.net`;
+  const optOutSender = `234700${Date.now()}@s.whatsapp.net`;
+  const taskId = await insertScheduledTask(optOutChat, optOutSender, 'Old personal reminder', Date.now() + 60_000);
+  await disableChatReminders(optOutChat);
+  assert.equal(await areChatRemindersDisabled(optOutChat), true, 'Reminder opt-out must persist by chat.');
+  assert.equal((await db.prepare('SELECT status FROM scheduled_tasks WHERE id = ?').get(taskId)).status, 'cancelled',
+    'Opt-out must cancel reminders already waiting in the scheduler.');
+  await enableChatReminders(optOutChat);
+  assert.equal(await areChatRemindersDisabled(optOutChat), false, 'A later explicit reminder request can opt back in.');
   assert(!(await namesFor('Don’t be stupid, stop performing a live web search for everything.')).includes('web_search'),
     'A correction against over-searching must leave the web tool unavailable.');
   assert(!(await namesFor('Ode.')).includes('web_search'), 'Casual chat must not expose live web search.');
@@ -217,7 +297,7 @@ async function main() {
     message: 'SQLITE_ERROR: API_KEY=private-value and internal stack details',
     data: { error: 'database failure' },
   });
-  assert.match(failedToolOutput, /did not complete/i);
+  assert.match(failedToolOutput, /unavailable right now/i);
   assert.doesNotMatch(failedToolOutput, /SQLITE_ERROR|API_KEY|private-value|database failure/i,
     'Failed tool details and data must not enter response synthesis.');
   const successfulToolOutput = formatToolResultForSynthesis('healthy_tool', {

@@ -6,10 +6,9 @@ import { OutboundSender } from '../../core/sender.js';
 import { antiBanEngine } from '../../security/anti-ban.js';
 import { llmClient } from '../../agent/llm-client.js';
 import { config } from '../../config/env.js';
-import { styleAdapter } from '../../learning/style-adapter.js';
 import { userProfileManager } from '../../memory/user-profiles.js';
 import { sanitizeAssistantResponse } from '../../agent/harness.js';
-import { isStudyCheckInQuietTime, studyCheckInService, type StudyCheckInRecord } from '../course-materials/study-checkins.js';
+import { areChatRemindersDisabled } from '../scheduler/scheduler-db.js';
 
 let activeEngagementSocket: WASocket | null = null;
 
@@ -52,9 +51,7 @@ export class EngagementPlugin implements IPlugin {
 
   private sock: WASocket | null = null;
   private loopInterval: NodeJS.Timeout | null = null;
-  private studyLoopInterval: NodeJS.Timeout | null = null;
   private isProcessing = false;
-  private isStudyProcessing = false;
 
   public setSocket(sock: WASocket | null): void {
     this.sock = sock;
@@ -76,12 +73,6 @@ export class EngagementPlugin implements IPlugin {
       this.loopInterval.unref();
     }
 
-    if (this.studyLoopInterval) clearInterval(this.studyLoopInterval);
-    this.studyLoopInterval = setInterval(() => {
-      void this.runStudyCheckInCycle();
-    }, 10 * 60 * 1000);
-    this.studyLoopInterval.unref?.();
-    void this.runStudyCheckInCycle();
   }
 
   public async onUnload(): Promise<void> {
@@ -89,65 +80,6 @@ export class EngagementPlugin implements IPlugin {
       clearInterval(this.loopInterval);
       this.loopInterval = null;
       console.log('[EngagementPlugin] Stopped proactive engagement scheduler.');
-    }
-    if (this.studyLoopInterval) {
-      clearInterval(this.studyLoopInterval);
-      this.studyLoopInterval = null;
-    }
-  }
-
-  private async makeStudyCheckIn(record: StudyCheckInRecord): Promise<{ text: string }> {
-    const checkups = [
-      `How far with *${record.courseQuery}*? Have you opened the notes small, or are you waiting for exam questions to enter your dreams? 😅`,
-      `Small study check-up for *${record.courseQuery}*: which idea have you revised today? Abeg, confidence alone no dey submit assignment 😂`,
-      `Oya, quick check: have you touched *${record.courseQuery}* today? Give it 15 minutes before “tomorrow” becomes your study plan again 😏`,
-    ];
-    return { text: checkups[Math.floor(Math.random() * checkups.length)] };
-  }
-
-  /** One due, user-specific study check-up per scheduler tick. Scheduled messages never contain drills. */
-  public async runStudyCheckInCycle(): Promise<{ executed: boolean; summary: string }> {
-    if (this.isStudyProcessing) return { executed: false, summary: 'Study check-in cycle already running.' };
-    if (restrictionGuard.isActive()) return { executed: false, summary: 'WhatsApp restriction is active; study check-ins are paused.' };
-    const socket = this.sock || activeEngagementSocket;
-    if (!socket) return { executed: false, summary: 'WhatsApp socket not connected.' };
-    if (isStudyCheckInQuietTime()) return { executed: false, summary: 'Lagos quiet hours are active; study check-ins are deferred.' };
-
-    this.isStudyProcessing = true;
-    let record: StudyCheckInRecord | null = null;
-    try {
-      record = await studyCheckInService.reserveDue();
-      if (!record) return { executed: false, summary: 'No course study check-in is due.' };
-
-      const checkIn = await this.makeStudyCheckIn(record);
-      const isGroup = record.chatJid.endsWith('@g.us');
-      await antiBanEngine.simulateTypingPresence(socket, record.chatJid, checkIn.text, false, 0, isGroup);
-      const dispatched = await OutboundSender.replyText(
-        socket,
-        record.chatJid,
-        checkIn.text,
-        undefined,
-        false,
-        true,
-        undefined,
-        false,
-      );
-      if (!dispatched?.key?.id) {
-        await studyCheckInService.scheduleRetry(record);
-        return { executed: false, summary: 'WhatsApp did not accept the study check-in; it will be retried later.' };
-      }
-
-      await studyCheckInService.markDelivered(record, checkIn.text);
-      await logAutonomousAction('course_study_checkin', record.chatJid, record.fileName, checkIn.text.slice(0, 300));
-      return { executed: true, summary: `Delivered a course study check-up to ${record.chatJid}.` };
-    } catch (error: any) {
-      if (record) {
-        await studyCheckInService.scheduleRetry(record).catch(() => undefined);
-      }
-      console.warn(`[EngagementPlugin] Study check-in failed gracefully: ${String(error?.message || error).slice(0, 180)}`);
-      return { executed: false, summary: 'Study check-in could not be completed; it was deferred.' };
-    } finally {
-      this.isStudyProcessing = false;
     }
   }
 
@@ -190,6 +122,7 @@ export class EngagementPlugin implements IPlugin {
         for (const row of candidateRows) {
           const chatJid = row.chat_jid;
           if (chatJid.endsWith('@g.us')) continue;
+          if (await areChatRemindersDisabled(chatJid)) continue;
 
           // Strict Anti-Ban: Contact must have sent at least one inbound message to the bot
           const inboundCheck = await db.prepare(`
@@ -272,6 +205,7 @@ export class EngagementPlugin implements IPlugin {
         for (const row of candidateGroups) {
           const chatJid = row.chat_jid;
           if (!chatJid.endsWith('@g.us')) continue;
+          if (await areChatRemindersDisabled(chatJid)) continue;
 
           // Must have at least 2 logged messages
           const countRow = await db.prepare(`
@@ -351,16 +285,6 @@ export class EngagementPlugin implements IPlugin {
 
     const isContact = target.targetType === 'contact';
     const isOwner = userProfileManager.isOwner(target.chatJid);
-    const style = await styleAdapter.getStyleContext(target.chatJid, 'check in on contact');
-    const exemplarsBlock =
-      style.fewShotExemplars.length > 0
-        ? `\n# Fine-Tuned Dialogue Exemplars (Strictly emulate this cadence):\n` +
-          style.fewShotExemplars
-            .slice(0, 4)
-            .map((ex) => `Context: "${ex.context}" -> Response: "${ex.response}"`)
-            .join('\n')
-        : '';
-
     const systemPrompt = `You are ${config.bot.name}, a sharp, culturally savvy real WhatsApp user created by Ademola (an aspiring ML/AI Engineer).
 You are casually following up on a WhatsApp chat that went quiet or had a dropped conversation thread.
 ${isOwner ? 'IMPORTANT: You are messaging your Creator & Owner, ADEMOLA. Address him warmly with respect and camaraderie.' : ''}
@@ -370,8 +294,8 @@ Guidelines:
 - Emojis: 0 to 1 emoji maximum. NEVER spam emojis.
 - STRICT RULE: NEVER sound like customer service or a corporate bot. NEVER say "How can I help you", "I hope you are doing well", "Feel free to reach out", "Let me know if you need assistance".
 ${isContact
-  ? '- For DMs: If there was a specific previous topic/issue/plan discussed, ask how it went or drop a casual check-up (e.g. "Yo, how did that exam/code go?", "Hey, did you sort that out?"). If the previous conversation was brief or general, just say a warm, casual hi/checking in (e.g., "Yo, how far? Just checking in on you", "Hey bro, hope your day is going smooth").'
-  : '- For Groups: Drop a casual reminder or follow-up regarding the previous topic discussed (e.g., "Btw guys, did anyone manage to sort that issue?", "Yo quick reminder on what we talked about earlier", "Anyone got updates on that?").'}${exemplarsBlock}`;
+  ? '- For DMs: If a specific non-academic topic or plan was discussed, ask briefly how it went. Otherwise send a warm, casual hello. Never mention courses, studying, lectures, exams, assignments, revision, quizzes, or drills.'
+  : '- For Groups: Send a short, casual follow-up about a non-academic discussion only. Never mention courses, studying, lectures, exams, assignments, revision, quizzes, or drills.'}`;
 
     const userPrompt = `Recent conversation context from this ${isContact ? 'private DM' : 'group chat'}:
 ${contextSnippet || '(No detailed recent history, just an earlier chat)'}
@@ -392,6 +316,10 @@ Drop a natural 1-2 sentence ${isContact ? 'check-in / hello' : 'reminder / follo
 
       // Strip quotes or markdown wrappers if model enclosed them and apply training pipeline sanitizer
       content = sanitizeAssistantResponse(content.replace(/^["'`]+|["'`]+$/g, '').trim());
+
+      if (/\b(?:study|studying|course|lecture|exam|assignment|revision|revise|quiz|drill|practice question|notes|homework|classwork|schoolwork|semester)\b/i.test(content)) {
+        throw new Error('Generated check-in referenced academic activity');
+      }
 
       // Ensure no robotic clichés sneaked in
       const lower = content.toLowerCase();
@@ -434,19 +362,29 @@ Drop a natural 1-2 sentence ${isContact ? 'check-in / hello' : 'reminder / follo
     target: EligibleTarget,
     customMessage?: string
   ): Promise<{ success: boolean; messageSent?: string; reason?: string }> {
+    if (await areChatRemindersDisabled(target.chatJid)) {
+      return { success: false, reason: 'Chat reminders are disabled.' };
+    }
     const messageText = customMessage || (await this.generateProactiveMessage(target));
+    if (await areChatRemindersDisabled(target.chatJid)) {
+      return { success: false, reason: 'Chat reminders are disabled.' };
+    }
 
     // 1. Simulate human reading and typing presence
     await antiBanEngine.simulateTypingPresence(sock, target.chatJid, messageText, false);
 
-    // 2. Dispatch with isProactiveCheckIn flag set to true
+    // Recheck after typing simulation so an opt-out received during the delay wins.
+    if (await areChatRemindersDisabled(target.chatJid)) {
+      return { success: false, reason: 'Chat reminders are disabled.' };
+    }
+
+    // 2. Dispatch through the regular outbound safety policy.
     const result = await OutboundSender.replyText(
       sock,
       target.chatJid,
       messageText,
       undefined,
       false,
-      false, // Do not treat proactive outreach as an inbound-triggered group reply.
       undefined,
       false // isReply: false; DMs still require a recent inbound interaction.
     );

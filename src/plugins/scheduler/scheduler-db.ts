@@ -1,5 +1,7 @@
 import { db } from '../../memory/db.js';
 
+const reminderOptOutKey = (chatJid: string) => `reminders_disabled:${encodeURIComponent(chatJid)}`;
+
 export interface ScheduledTask {
   id: number;
   chat_jid: string;
@@ -322,6 +324,61 @@ export async function cancelScheduledTask(id: number): Promise<boolean> {
     WHERE id = ? AND status = 'pending'
   `).run(id);
   return res.changes > 0;
+}
+
+/** Stops pending scheduled messages and reminder-like proactive messages in a chat until explicit opt-in. */
+export async function disableChatReminders(chatJid: string): Promise<number> {
+  const now = Date.now();
+  await db.prepare(`
+    INSERT INTO bot_settings (key, value, updated_at)
+    VALUES (?, '1', ?)
+    ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at
+  `).run(reminderOptOutKey(chatJid), now);
+
+  const result = await db.prepare(`
+    UPDATE scheduled_tasks
+    SET status = 'cancelled'
+    WHERE chat_jid = ? AND status = 'pending'
+  `).run(chatJid);
+  return Number(result.changes || 0);
+}
+
+/** An explicit new reminder request opts the chat back in. */
+export async function enableChatReminders(chatJid: string): Promise<void> {
+  await db.prepare('DELETE FROM bot_settings WHERE key = ?').run(reminderOptOutKey(chatJid));
+}
+
+export async function areChatRemindersDisabled(chatJid: string): Promise<boolean> {
+  const row = await db.prepare('SELECT value FROM bot_settings WHERE key = ? LIMIT 1').get(reminderOptOutKey(chatJid)) as { value: string } | undefined;
+  return row?.value === '1';
+}
+
+/** Cancels any legacy study reminder rows left by earlier deployments. */
+export async function cancelPendingStudyReminders(): Promise<number> {
+  const result = await db.prepare(`
+    UPDATE scheduled_tasks
+    SET status = 'cancelled'
+    WHERE status = 'pending'
+      AND (
+        LOWER(COALESCE(topic, '')) LIKE '%study%'
+        OR LOWER(COALESCE(topic, '')) LIKE '%course%check%'
+        OR LOWER(COALESCE(message, '')) LIKE '%study%'
+        OR LOWER(COALESCE(message, '')) LIKE '%revision%'
+        OR LOWER(COALESCE(message, '')) LIKE '%revise%'
+        OR LOWER(COALESCE(message, '')) LIKE '%quiz%'
+        OR LOWER(COALESCE(message, '')) LIKE '%drill%'
+        OR LOWER(COALESCE(message, '')) LIKE '%practice question%'
+        OR LOWER(COALESCE(message, '')) LIKE '%exam prep%'
+        OR LOWER(COALESCE(custom_prompt, '')) LIKE '%study%'
+        OR LOWER(COALESCE(custom_prompt, '')) LIKE '%revision%'
+        OR LOWER(COALESCE(custom_prompt, '')) LIKE '%revise%'
+        OR LOWER(COALESCE(custom_prompt, '')) LIKE '%quiz%'
+        OR LOWER(COALESCE(custom_prompt, '')) LIKE '%drill%'
+        OR LOWER(COALESCE(custom_prompt, '')) LIKE '%practice question%'
+        OR LOWER(COALESCE(custom_prompt, '')) LIKE '%exam prep%'
+      )
+  `).run();
+  return Number(result.changes || 0);
 }
 
 /**

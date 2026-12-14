@@ -7,6 +7,20 @@ export interface StyleAdapterContext {
 }
 
 export class StyleAdapter {
+  private isStudyNudgeExemplar(context: string, response: string): boolean {
+    const text = `${context}\n${response}`.toLowerCase();
+    if (/\b(?:quiz(?:zes)?|drill(?:s)?|practice questions?)\b/.test(text)) return true;
+    const academicTopic = /\b(?:study|studying|revision|revise|course|lecture|exam|assignment|academic|school)\b/.test(text);
+    const unsolicitedNudge = /\b(?:remind(?:er|ing)?|nudge|check.?in|read one small section|future self is tired|emergency rescue at 2 a\.m\.|give the notes 15 minutes today)\b/.test(text);
+    return academicTopic && unsolicitedNudge;
+  }
+
+  private isCapabilityClaimExemplar(context: string, response: string): boolean {
+    const asksAboutIdentity = /\b(?:who are you|who is this|who am i talking to|what can you do|what are your capabilities|wetin you fit do)\b/i.test(context);
+    const claimsCapabilities = /\b(?:web searches?|live lookups?|web lookups?|pdf summaries|media downloads?|image generation|tools|reminders?|voice notes|contact management|group management)\b/i.test(response);
+    return asksAboutIdentity && claimsCapabilities;
+  }
+
   /**
    * Detects the underlying intent or vibe of an incoming user message
    * to select the most relevant few-shot training exemplars for the prompt.
@@ -116,7 +130,9 @@ export class StyleAdapter {
 
         scored.sort((a, b) => b.score - a.score);
         for (const item of scored) {
-          if (item.score >= 0.20 && exemplars.length < 3) {
+          if (item.score >= 0.20 && exemplars.length < 3
+            && !this.isStudyNudgeExemplar(item.context_text, item.response_text)
+            && !this.isCapabilityClaimExemplar(item.context_text, item.response_text)) {
             exemplars.push({
               context_text: item.context_text,
               response_text: item.response_text,
@@ -138,7 +154,9 @@ export class StyleAdapter {
       `).all(targetVibe) as Array<{ context_text: string; response_text: string; response_type: string }>;
 
       for (const t of targeted) {
-        if (!exemplars.some((e) => e.context_text === t.context_text) && exemplars.length < 3) {
+        if (!this.isStudyNudgeExemplar(t.context_text, t.response_text)
+          && !this.isCapabilityClaimExemplar(t.context_text, t.response_text)
+          && !exemplars.some((e) => e.context_text === t.context_text) && exemplars.length < 3) {
           exemplars.push(t);
         }
       }
@@ -166,8 +184,7 @@ export class StyleAdapter {
       if (targetVibe === 'academic' && targeted.length === 0) {
         exemplars.push(
           { context_text: 'Help me understand this course topic', response_text: 'Let’s break it down with the course notes first, then I’ll explain the tricky bit in plain language.', response_type: 'text' },
-          { context_text: 'I have an assignment and I am lost', response_text: 'Send the question or the relevant lecture page. We’ll work it through one step at a time—no academic panic needed yet.', response_type: 'text' },
-          { context_text: 'Remind me to study', response_text: 'Read one small section today. Your future self is tired of doing emergency rescue at 2 a.m.', response_type: 'text' }
+          { context_text: 'I have an assignment and I am lost', response_text: 'Send the question or the relevant lecture page. We’ll work it through one step at a time—no academic panic needed yet.', response_type: 'text' }
         );
       }
     }
@@ -185,7 +202,9 @@ export class StyleAdapter {
       `).all() as Array<{ context_text: string; response_text: string; response_type: string }>;
 
       for (const g of general) {
-        if (!existingContexts.has(g.context_text) && exemplars.length < 5) {
+        if (!this.isStudyNudgeExemplar(g.context_text, g.response_text)
+          && !this.isCapabilityClaimExemplar(g.context_text, g.response_text)
+          && !existingContexts.has(g.context_text) && exemplars.length < 5) {
           exemplars.push(g);
           existingContexts.add(g.context_text);
         }
@@ -197,10 +216,12 @@ export class StyleAdapter {
       response: e.response_text,
       type: e.response_type,
     }));
+    const isCapabilityQuestion = /\b(?:what can you do|what are your capabilities|what do you handle|what features do you have|what actions can you take|what can this bot do|wetin you fit do)\b/i.test(incomingText || '');
 
     return {
       styleGuidance,
-      fewShotExemplars: formattedExemplars,
+      // Persisted identity examples can describe capabilities removed or reconfigured later.
+      fewShotExemplars: isCapabilityQuestion ? [] : formattedExemplars,
     };
   }
 }

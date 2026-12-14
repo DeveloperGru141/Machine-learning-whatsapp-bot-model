@@ -4,11 +4,10 @@ import { userProfileManager } from '../../memory/user-profiles.js';
 import { BotTool, ExecutionContext, IPlugin, ToolResult } from '../types.js';
 import { courseMaterialService, CourseMaterialService, googleDriveCourseAdapter } from './course-material-service.js';
 import { CourseDriveSource, GOOGLE_PDF_MIME } from './google-drive-adapter.js';
-import { studyCheckInService } from './study-checkins.js';
-import { extractCourseSelection } from '../../agent/study-intent.js';
+import { extractCourseSelection } from '../../agent/course-intent.js';
 
 function unindexedCourseGuidance(course: string): string {
-  return `No indexed course documents match "${course}". The shared Drive index currently contains Information Technology (IT) course materials only. Before starting a course-specific study session, tell the student this course is not currently in that index and ask which option they prefer: provide/upload the course material here, explicitly ask for a live web search about the course, or get a general explanation from model knowledge. Do not substitute another indexed course or start a quiz from unrelated PDFs.`;
+  return `No indexed course documents match "${course}". The shared Drive index currently contains Information Technology (IT) course materials only. Before giving a course-specific answer, tell the student this course is not currently in that index and ask which option they prefer: provide/upload the course material here, explicitly ask for a live web search about the course, or get a general explanation from model knowledge. Do not substitute another indexed course.`;
 }
 
 function displayName(fileName: string): string {
@@ -154,84 +153,6 @@ export function createCourseMaterialsPlugin(
           message: `Summarize "${source.name}"${source.coursePath ? ` from ${source.coursePath}` : ''} in plain language for a student. Explain the main ideas, define key terms simply, add a small example only when supported by the source, and finish with a short recap. Keep facts grounded in the provided pages and cite the PDF/page numbers. ${coverage}`,
           data: `${source.coursePath ? `${source.coursePath} / ` : ''}${source.name} (${pageLabel})\n${source.text}`,
         };
-      },
-    },
-    {
-      name: 'start_course_drill',
-      description: 'Starts one randomized, source-grounded exam-practice question from an indexed course document. Ask only one question and do not reveal its answer; use the saved source to grade the student’s next reply.',
-      parameters: {
-        type: 'object',
-        properties: {
-          course_or_pdf: { type: 'string', minLength: 2, maxLength: 180, description: 'Optional course code, topic, or PDF title to focus the random practice question.' },
-        },
-      },
-      execute: async (args: { course_or_pdf?: string }, ctx: ExecutionContext): Promise<ToolResult> => {
-        const focus = typeof args.course_or_pdf === 'string' ? args.course_or_pdf.trim() : '';
-        const source = await service.getRandomStudySource(focus || undefined);
-        if (!source) {
-          if (focus) {
-            const resolved = await service.resolveDocument(focus);
-            if (resolved.kind === 'ambiguous') return { success: false, message: `Several course documents match that focus: ${resolved.names.join('; ')}` };
-          }
-          return { success: false, message: 'There is no indexed course material for that drill yet. Sync the Drive materials first or choose a different course/document.' };
-        }
-        await service.setPendingStudyDrill(ctx.chatJid, source);
-        const pages = source.pageStart === source.pageEnd ? `page ${source.pageStart}` : `pages ${source.pageStart}-${source.pageEnd}`;
-        return {
-          success: true,
-          message: `Ask the student exactly one likely exam-style practice question that can be answered from the following source. Do not reveal the answer or invent material outside it. Keep it short, cite "${source.coursePath ? `${source.coursePath} / ` : ''}${source.name}" ${pages}, and let the student answer before giving feedback. The source has been saved privately for grading the next reply.`,
-          data: `${source.coursePath ? `${source.coursePath} / ` : ''}${source.name} (${pages})\n${source.text}`,
-        };
-      },
-    },
-    {
-      name: 'allow_group_study_checkins',
-      description: 'Owner-only permission to post automatic study check-in reminders in the current WhatsApp group. The group must be specifically approved first.',
-      parameters: { type: 'object', properties: {} },
-      execute: async (_args: unknown, ctx: ExecutionContext): Promise<ToolResult> => {
-        if (!ctx.isGroup || !ctx.chatJid.endsWith('@g.us')) return { success: false, message: 'Run this permission action inside the WhatsApp group you want to approve.' };
-        const isOwner = userProfileManager.isOwner(ctx.senderJid, ctx.senderName) || await userProfileManager.isConfiguredOwnerAlias(ctx.senderJid);
-        if (!isOwner) return { success: false, message: 'Only the bot owner can approve automatic study posts in a group.' };
-        await studyCheckInService.allowGroup(ctx.chatJid, ctx.senderJid);
-        return { success: true, message: 'This group is approved for automatic study reminders. They will start after a course discussion matches an indexed course document. Only approved groups can receive these automatic posts; drills still require an explicit request.' };
-      },
-    },
-    {
-      name: 'disable_group_study_checkins',
-      description: 'Owner-only action to revoke permission and stop automatic study reminders in the current WhatsApp group.',
-      parameters: { type: 'object', properties: {} },
-      execute: async (_args: unknown, ctx: ExecutionContext): Promise<ToolResult> => {
-        if (!ctx.isGroup || !ctx.chatJid.endsWith('@g.us')) return { success: false, message: 'Run this permission action inside the WhatsApp group you want to disable.' };
-        const isOwner = userProfileManager.isOwner(ctx.senderJid, ctx.senderName) || await userProfileManager.isConfiguredOwnerAlias(ctx.senderJid);
-        if (!isOwner) return { success: false, message: 'Only the bot owner can revoke automatic study-post permission for a group.' };
-        const disabled = await studyCheckInService.disableGroup(ctx.chatJid);
-        return disabled
-          ? { success: true, message: 'Automatic study reminders are disabled for this group. Existing study schedules have been paused.' }
-          : { success: true, message: 'This group did not have automatic study-post permission enabled.' };
-      },
-    },
-    {
-      name: 'pause_study_checkins',
-      description: 'Pauses automatic study reminder check-ins for the current private chat.',
-      parameters: { type: 'object', properties: {} },
-      execute: async (_args: unknown, ctx: ExecutionContext): Promise<ToolResult> => {
-        if (ctx.isGroup || ctx.chatJid.endsWith('@g.us')) return { success: false, message: 'Study check-ins can only be managed in a private chat.' };
-        const paused = await studyCheckInService.pause(ctx.chatJid);
-        return paused
-          ? { success: true, message: 'Automatic study reminders are paused for this chat. Say “resume study check-ins” whenever you want them back.' }
-          : { success: true, message: 'There is no active automatic study-check-in schedule in this chat.' };
-      },
-    },
-    {
-      name: 'resume_study_checkins',
-      description: 'Resumes automatic study reminder check-ins for the current private chat.',
-      parameters: { type: 'object', properties: {} },
-      execute: async (_args: unknown, ctx: ExecutionContext): Promise<ToolResult> => {
-        if (ctx.isGroup || ctx.chatJid.endsWith('@g.us')) return { success: false, message: 'Study check-ins can only be managed in a private chat.' };
-        const resumed = await studyCheckInService.resume(ctx.chatJid);
-        return resumed
-          ? { success: true, message: 'Automatic study check-ins are back on. I’ll send a source-grounded quiz or playful study check-up at a randomized interval of about two hours.' }
-          : { success: true, message: 'There is no recent course-study schedule to resume yet. Discuss an indexed course document with me first.' };
       },
     },
     {

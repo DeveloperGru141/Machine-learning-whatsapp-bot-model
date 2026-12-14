@@ -48,7 +48,7 @@ export interface CourseSyncFileStatus {
   updatedAt: number;
 }
 
-export interface CourseStudySource {
+export interface CourseTextSource {
   fileId: string;
   name: string;
   coursePath: string;
@@ -57,7 +57,7 @@ export interface CourseStudySource {
   text: string;
 }
 
-export interface CourseSummarySource extends CourseStudySource {
+export interface CourseSummarySource extends CourseTextSource {
   complete: boolean;
   selectedChunks: number;
   totalChunks: number;
@@ -69,28 +69,7 @@ export interface CourseOverviewSource {
   text: string;
 }
 
-export interface PendingCourseDrill {
-  sourceText: string;
-  fileName: string;
-  pageStart: number;
-  pageEnd: number;
-  createdAt: number;
-}
-
 const SUMMARY_SOURCE_CHAR_LIMIT = 9_000;
-const STUDY_DRILL_TTL_MS = 24 * 60 * 60 * 1000;
-
-/** Avoid grading greetings, new questions, and requests to start/stop another drill as quiz answers. */
-export function isLikelyCourseDrillAnswer(message: string): boolean {
-  const text = (message || '').trim();
-  if (!text) return false;
-  if (/^(?:i don't know|i do not know|idk|no idea|skip|pass|stop quiz|stop drill|cancel quiz|cancel drill)$/i.test(text)) return true;
-  if (/\b(?:quiz me|test me|drill me|another question|another practice question|next question|start a quiz|start a drill)\b/i.test(text)) return false;
-  if (/^(?:hi|hello|hey|thanks|thank you|good morning|good evening)\b[!. ]*$/i.test(text)) return false;
-  if (/^(?:what|why|how|when|where|who|which|can you|could you|please explain|explain|define|summari[sz]e|tell me)\b/i.test(text)) return false;
-  if (text.includes('?')) return false;
-  return true;
-}
 
 export function parsePdfPages(extracted: string): CoursePageText[] {
   const pages: CoursePageText[] = [];
@@ -183,7 +162,6 @@ export class CourseMaterialService {
       maxOcrPages: 100,
       ocrTimeoutMs: 180_000,
     }),
-    private readonly random: () => number = Math.random,
     private readonly extractDocx: (buffer: Buffer) => string = extractTextFromDocx
   ) {}
 
@@ -497,76 +475,6 @@ export class CourseMaterialService {
 
     if (!excerpts.length) return { documentCount: documents.length, excerptCount: 0, text: '' };
     return { documentCount: documents.length, excerptCount: excerpts.length, text: excerpts.join('\n\n') };
-  }
-
-  public async getRandomStudySource(fileNameQuery?: string): Promise<CourseStudySource | null> {
-    let documents = await db.prepare('SELECT drive_file_id AS id, name, course_path AS coursePath FROM course_documents ORDER BY name COLLATE NOCASE').all() as any[];
-    if (fileNameQuery?.trim()) {
-      const resolved = await this.resolveDocument(fileNameQuery);
-      if (resolved.kind === 'found') {
-        documents = documents.filter((row) => String(row.id) === resolved.file.id);
-      } else if (resolved.kind === 'ambiguous') {
-        const folderMatches = documents.filter((row) => matchesCourseScope({
-          name: String(row.name || ''),
-          coursePath: String(row.coursePath || ''),
-        }, fileNameQuery));
-        if (!folderMatches.length) return null;
-        documents = folderMatches;
-      } else {
-        return null;
-      }
-    }
-    if (!documents.length) return null;
-    const document = documents[Math.min(documents.length - 1, Math.floor(this.random() * documents.length))];
-    const chunks = await db.prepare(`
-      SELECT drive_file_id AS fileId, page_start AS pageStart, page_end AS pageEnd, text
-      FROM course_document_chunks WHERE drive_file_id = ? ORDER BY chunk_index
-    `).all(String(document.id)) as any[];
-    if (!chunks.length) return null;
-    const chunk = chunks[Math.min(chunks.length - 1, Math.floor(this.random() * chunks.length))];
-    return {
-      fileId: String(chunk.fileId),
-      name: String(document.name),
-      coursePath: String(document.coursePath || ''),
-      pageStart: Number(chunk.pageStart),
-      pageEnd: Number(chunk.pageEnd),
-      text: String(chunk.text).slice(0, 1400),
-    };
-  }
-
-  public async setPendingStudyDrill(chatJid: string, source: CourseStudySource, now = Date.now()): Promise<void> {
-    await db.prepare(`
-      INSERT INTO course_study_drill_sessions (chat_jid, source_text, file_name, page_start, page_end, created_at, expires_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(chat_jid) DO UPDATE SET
-        source_text = excluded.source_text, file_name = excluded.file_name,
-        page_start = excluded.page_start, page_end = excluded.page_end,
-        created_at = excluded.created_at, expires_at = excluded.expires_at
-    `).run(chatJid, source.text, source.name, source.pageStart, source.pageEnd, now, now + STUDY_DRILL_TTL_MS);
-  }
-
-  public async getPendingStudyDrill(chatJid: string, now = Date.now()): Promise<PendingCourseDrill | null> {
-    const row = await db.prepare(`
-      SELECT source_text AS sourceText, file_name AS fileName, page_start AS pageStart,
-        page_end AS pageEnd, created_at AS createdAt, expires_at AS expiresAt
-      FROM course_study_drill_sessions WHERE chat_jid = ?
-    `).get(chatJid) as any;
-    if (!row) return null;
-    if (Number(row.expiresAt) <= now) {
-      await this.clearPendingStudyDrill(chatJid);
-      return null;
-    }
-    return {
-      sourceText: String(row.sourceText),
-      fileName: String(row.fileName),
-      pageStart: Number(row.pageStart),
-      pageEnd: Number(row.pageEnd),
-      createdAt: Number(row.createdAt),
-    };
-  }
-
-  public async clearPendingStudyDrill(chatJid: string): Promise<void> {
-    await db.prepare('DELETE FROM course_study_drill_sessions WHERE chat_jid = ?').run(chatJid);
   }
 
   public async search(query: string, limit = 5): Promise<CourseSearchResult[]> {

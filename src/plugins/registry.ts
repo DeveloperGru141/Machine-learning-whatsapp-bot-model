@@ -1,6 +1,7 @@
 import { IPlugin, BotTool, ExecutionContext, ToolResult } from './types.js';
 import { isDirectContactSendRequest, isExplicitWebLookupRequest, requiresCurrentWebEvidence } from '../agent/query-intent.js';
-import { shouldSearchCourseMaterials } from '../agent/study-intent.js';
+import { shouldSearchCourseMaterials } from '../agent/course-intent.js';
+import { isReminderOptOutRequest } from '../agent/reminder-intent.js';
 import type { CourseConversationContext } from '../agent/course-context.js';
 
 export class PluginRegistry {
@@ -150,6 +151,14 @@ export class PluginRegistry {
     return Array.from(this.tools.values());
   }
 
+  /** Returns human-readable descriptions from the tools registered in this process. */
+  public getCapabilityDescriptions(isGroup?: boolean): string[] {
+    return this.getAllTools()
+      .filter((tool) => isGroup !== false || tool.name !== 'tag_all')
+      .map((tool) => tool.description.trim())
+      .filter(Boolean);
+  }
+
   public getGroqToolDefinitions(isGroup?: boolean): any[] {
     const groupOnlyTools = new Set(['tag_all']);
     let tools = this.getAllTools();
@@ -183,28 +192,12 @@ export class PluginRegistry {
     const courseSourceRequest = Boolean(courseConversation?.shouldSearch) || shouldSearchCourseMaterials(userMessage);
     const selected = new Set<string>();
 
-    // Use dedicated course actions for simple summaries, drills, and Drive sync status.
+    // Use dedicated course actions for summaries and Drive sync status.
     const summaryIntent = /\b(?:summari[sz]e|summary|simple terms|plain language|break down)\b/.test(text)
       && (courseSourceRequest || hasActiveCourse);
-    const drillIntent = /\b(?:quiz me|test me|drill me|practice question|exam question|revision question|random(?:ly)? (?:quiz|test|drill)|ask me a question|next question|another practice question)\b/.test(text);
-    const pauseStudyCheckInsIntent = /\b(?:pause|stop|disable|turn off|switch off|no more)\b/.test(text)
-      && /\b(?:automatic|auto|surprise)?\s*(?:study check[- ]?ins?|study reminders?|study quizzes|surprise quizzes|automatic quizzes)\b/.test(text);
-    const resumeStudyCheckInsIntent = /\b(?:resume|restart|enable|turn on|switch on|start)\b/.test(text)
-      && /\b(?:automatic|auto|surprise)?\s*(?:study check[- ]?ins?|study reminders?|study quizzes|surprise quizzes|automatic quizzes)\b/.test(text);
-    const allowGroupStudyCheckInsIntent = /\b(?:allow|approve|authorize|permit|enable)\b/.test(text)
-      && /\b(?:group|groups)\b/.test(text)
-      && /\b(?:automatic|auto|study|quiz|reminder)\b/.test(text);
-    const disableGroupStudyCheckInsIntent = /\b(?:revoke|disable|stop|turn off|remove)\b/.test(text)
-      && /\b(?:group|groups)\b/.test(text)
-      && /\b(?:automatic|auto|study|quiz|reminder|permission)\b/.test(text);
     const syncStatusIntent = /\b(?:status|downloaded|indexed|sync results?|what worked|what failed)\b/.test(text)
       && /\b(?:course pdfs?|course materials?|drive|lecture notes?|handouts?)\b/.test(text);
-    if (allowGroupStudyCheckInsIntent || disableGroupStudyCheckInsIntent) {
-      if (isGroup !== false) selected.add(allowGroupStudyCheckInsIntent ? 'allow_group_study_checkins' : 'disable_group_study_checkins');
-    } else if (pauseStudyCheckInsIntent) selected.add('pause_study_checkins');
-    else if (resumeStudyCheckInsIntent) selected.add('resume_study_checkins');
-    else if (drillIntent && (courseSourceRequest || hasActiveCourse)) selected.add('start_course_drill');
-    else if (summaryIntent) selected.add('summarize_course_pdf');
+    if (summaryIntent) selected.add('summarize_course_pdf');
     else if (syncStatusIntent) selected.add('course_pdf_sync_status');
     else if (shouldSearchCourseMaterials(userMessage) || (courseConversation?.shouldSearch && courseConversation.isFollowUp)) selected.add('search_course_materials');
     if (summaryIntent && courseConversation?.shouldSearch) selected.add('search_course_materials');
@@ -341,8 +334,9 @@ export class PluginRegistry {
     }
 
     // 6. Reminders and scheduled broadcasts
-    if (!(allowGroupStudyCheckInsIntent || disableGroupStudyCheckInsIntent || pauseStudyCheckInsIntent || resumeStudyCheckInsIntent) &&
-        (text.includes('remind') || text.includes('alarm') || text.includes('timer'))) {
+    if (isReminderOptOutRequest(userMessage)) {
+      selected.add('stop_chat_reminders');
+    } else if (text.includes('remind') || text.includes('alarm') || text.includes('timer')) {
       selected.add('set_reminder');
     }
     if (text.includes('schedule') && /\b(?:daily|broadcast|morning|quote|verse|motivation)\b/.test(text)) {
