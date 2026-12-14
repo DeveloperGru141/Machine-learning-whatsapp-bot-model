@@ -1,5 +1,6 @@
 import makeWASocket, {
   DisconnectReason,
+  S_WHATSAPP_NET,
   useMultiFileAuthState,
   fetchLatestWaWebVersion,
   Browsers,
@@ -119,6 +120,9 @@ function makeRoomInViewOnceArchive(directory: string, nextFilePath: string, inco
 }
 
 export class WhatsAppClient {
+  private static readonly SOCKET_PROBE_INTERVAL_MS = 20_000;
+  private static readonly SOCKET_PROBE_TIMEOUT_MS = 8_000;
+  private static readonly SOCKET_PROBE_FAILURE_LIMIT = 2;
   private sock: WASocket | null = null;
   private logger = pino({ level: process.env.BAILEYS_LOG_LEVEL || 'warn' });
   private refreshAccountStanding: (() => Promise<void>) | null = null;
@@ -126,6 +130,8 @@ export class WhatsAppClient {
   private reconnectTimer: NodeJS.Timeout | null = null;
   private isConnecting = false;
   private keepAliveInterval: NodeJS.Timeout | null = null;
+  private keepAliveProbeInFlight = false;
+  private keepAliveProbeFailures = 0;
   private unrepliedScanInterval: NodeJS.Timeout | null = null;
   private unrepliedDebounceTimer: NodeJS.Timeout | null = null;
   private isScanningUnreplied = false;
@@ -493,8 +499,53 @@ export class WhatsAppClient {
 
   private startKeepAlive(): void {
     this.stopKeepAlive();
-    // Keep-alive is handled natively by Baileys keepAliveIntervalMs (iq ping frames).
-    // Manual presence updates are avoided to prevent WhatsApp stream terminations.
+    this.keepAliveProbeFailures = 0;
+
+    // Baileys' native keepalive checks whether any frame arrives, but it only logs
+    // a timed-out ping query. Probe the WA IQ ping response ourselves so a socket
+    // that looks open but no longer receives server acknowledgements is closed
+    // and reconnected before messages sit in WhatsApp's queue for several minutes.
+    this.keepAliveInterval = setInterval(() => {
+      const probeSocket = this.sock;
+      if (
+        !probeSocket ||
+        probeSocket !== this.sock ||
+        !this.authenticatedSocketOpen ||
+        !probeSocket.ws.isOpen ||
+        this.keepAliveProbeInFlight
+      ) return;
+
+      this.keepAliveProbeInFlight = true;
+      void probeSocket.query({
+        tag: 'iq',
+        attrs: { to: S_WHATSAPP_NET, type: 'get', xmlns: 'w:p' },
+        content: [{ tag: 'ping', attrs: {} }],
+      }, WhatsAppClient.SOCKET_PROBE_TIMEOUT_MS).then(() => {
+        if (this.sock === probeSocket) this.keepAliveProbeFailures = 0;
+      }).catch((error: any) => {
+        if (this.sock !== probeSocket || !this.authenticatedSocketOpen) return;
+        this.keepAliveProbeFailures++;
+        console.warn(
+          `[WhatsAppClient] Active WhatsApp ping probe failed (${this.keepAliveProbeFailures}/${WhatsAppClient.SOCKET_PROBE_FAILURE_LIMIT}): ${String(error?.message || error).slice(0, 140)}`
+        );
+
+        if (
+          this.keepAliveProbeFailures >= WhatsAppClient.SOCKET_PROBE_FAILURE_LIMIT &&
+          probeSocket.ws.isOpen
+        ) {
+          console.error('[WhatsAppClient] WhatsApp stopped acknowledging health probes; reconnecting the registered socket with its saved session.');
+          void probeSocket.end(new Boom(
+            'Connection Terminated: WhatsApp health probe failed twice',
+            { statusCode: DisconnectReason.connectionLost }
+          )).catch((endError: any) => {
+            console.warn(`[WhatsAppClient] Could not end the unhealthy socket cleanly: ${endError?.message || endError}`);
+          });
+        }
+      }).finally(() => {
+        this.keepAliveProbeInFlight = false;
+      });
+    }, WhatsAppClient.SOCKET_PROBE_INTERVAL_MS);
+    this.keepAliveInterval.unref?.();
   }
 
   private stopKeepAlive(): void {
@@ -1825,12 +1876,24 @@ export class WhatsAppClient {
           const jid = msg.key?.remoteJid || '';
           return Boolean(jid) && !jid.endsWith('@g.us') && !jid.includes('broadcast') && !jid.endsWith('@newsletter');
         });
+        if (incomingDms.length > 0) this.keepAliveProbeFailures = 0;
         const dmLids = incomingDms.filter((msg) => msg.key?.remoteJid?.endsWith('@lid')).length;
         const dmPns = incomingDms.filter((msg) => msg.key?.remoteJid?.endsWith('@s.whatsapp.net')).length;
         const groups = incoming.filter((msg) => msg.key?.remoteJid?.endsWith('@g.us')).length;
         const missingContent = incoming.filter((msg) => !msg.message).length;
+        const oldestInboundDmAgeSeconds = incomingDms.reduce((oldestAge, msg) => {
+          const timestampValue = msg.messageTimestamp as any;
+          const rawTimestamp = typeof timestampValue?.toNumber === 'function'
+            ? timestampValue.toNumber()
+            : typeof timestampValue?.low === 'number'
+              ? (timestampValue.unsigned ? timestampValue.low : timestampValue.low >>> 0)
+              : Number(timestampValue);
+          if (!Number.isFinite(rawTimestamp) || rawTimestamp <= 0) return oldestAge;
+          const timestampMs = rawTimestamp > 1e11 ? rawTimestamp : rawTimestamp * 1000;
+          return Math.max(oldestAge, Math.max(0, Math.floor((Date.now() - timestampMs) / 1000)));
+        }, 0);
         console.log(
-          `[BaileysInbound] upsert type=${event.type || 'unknown'} batch=${messages.length} inboundDm=${incomingDms.length} dmLid=${dmLids} dmPn=${dmPns} groups=${groups} missingContent=${missingContent}`
+          `[BaileysInbound] upsert type=${event.type || 'unknown'} batch=${messages.length} inboundDm=${incomingDms.length} dmLid=${dmLids} dmPn=${dmPns} groups=${groups} missingContent=${missingContent} oldestDmAgeSec=${oldestInboundDmAgeSeconds}`
         );
 
         for (const msg of messages) {
